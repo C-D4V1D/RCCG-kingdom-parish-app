@@ -5,6 +5,16 @@ function getIncomeCashWithAccountant(r, rates){
   return Math.max(0, Number(r.totalCollection || 0) - Number(r.bankTransferAmount || 0) - Number(r.directPettyCash || 0) - teacher);
 }
 function isDepositEffective(t){return !['pending','flagged','deleted'].includes(t.verificationStatus || '');}
+// Bank-statement deposit match: an unrecorded money-in bank line of exactly the amount
+// being deposited is itself proof the cash reached the bank, so the slip photo is optional
+// when one of these exists. Newest line first.
+export function matchingBankDepositLines(entries, amount){
+  const target = Number(amount)||0;
+  if(target < 0.5) return [];
+  return (Array.isArray(entries)?entries:[])
+    .filter(e=>e && e.status==='unrecorded' && e.direction==='in' && Math.abs(Number(e.amount||0)-target) <= 0.5)
+    .sort((a,b)=>String(b.date||'').localeCompare(String(a.date||'')));
+}
 function isLoggedExpense(e){return !!e && ['approved','pending','pending_approval'].includes(e.status);}
 function splitRemittancePaid(r){
   if(r.bankAmount != null || r.cashAmount != null) return {bank:r.bankAmount || 0,cash:r.cashAmount || 0};
