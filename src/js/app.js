@@ -1,4 +1,4 @@
-import { computeAccountantCashPool, accountantLoanCashMovements } from './cash-pool.js';
+import { computeAccountantCashPool, accountantLoanCashMovements, matchingBankDepositLines } from './cash-pool.js';
 // ================================================================
 // RCCG KINGDOM PARISH — FINANCE & ACCOUNTING APP
 // Full SPA: Auth · Income · Remittances · Expenses · Petty Cash
@@ -8441,8 +8441,9 @@ async function submitCashDeposit(incomeId, btn=null){
 
 async function confirmBulkDeposit(){
   if(!canAction('income_deposit')){ showAlert('You do not have permission to record deposits.','danger'); return; }
-  const [allIncome, allCashTx, remRatesData, allExpenses, pettyHistory, balance, allRemsCBD, allSatFundsCBD] = await Promise.all([
-    DB.getIncome(), DB.getCashTransactions(), getRemRates(), DB.getExpenses(), DB.getPetty(), calcChurchBalance(), DB.getRemittances(), DB.getSatelliteFunds()
+  const [allIncome, allCashTx, remRatesData, allExpenses, pettyHistory, balance, allRemsCBD, allSatFundsCBD, reconEntriesCBD] = await Promise.all([
+    DB.getIncome(), DB.getCashTransactions(), getRemRates(), DB.getExpenses(), DB.getPetty(), calcChurchBalance(), DB.getRemittances(), DB.getSatelliteFunds(),
+    DB.getBankReconEntries().catch(()=>[])
   ]);
   const remRates = remRatesData.rates || DEFAULT_REMITTANCE_RATES;
   const cashWithAccountant = balance.cashWithAccountant;
@@ -8483,6 +8484,10 @@ async function confirmBulkDeposit(){
   // Store for submit
   state._bulkDepositPending  = incomeItems;
   state._bulkDepositCashBalance = cashWithAccountant;
+  // Bank-statement shortcut: an unrecorded money-in bank line of exactly this amount is
+  // itself proof the cash reached the bank — picking it makes the slip photo optional.
+  const matchedBankLines = matchingBankDepositLines(reconEntriesCBD, cashWithAccountant);
+  state._bulkDepositBankLines = matchedBankLines;
 
   const today = new Date().toISOString().split('T')[0];
 
@@ -8570,7 +8575,25 @@ async function confirmBulkDeposit(){
         <option value="mobile_transfer">Mobile / Internet Banking Transfer</option>
       </select>
     </div>
+    ${matchedBankLines.length?`
     <div class="form-group">
+      <label class="form-label">Bank statement already shows this deposit?</label>
+      <div style="font-size:11px;color:var(--text2);margin-bottom:8px">The bank statement has an unrecorded deposit of exactly ${fmt(cashWithAccountant)}. Select it to record without a slip photo — the statement line is the proof.</div>
+      ${matchedBankLines.map(l=>`
+      <label style="display:flex;gap:8px;align-items:flex-start;padding:9px 10px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;cursor:pointer">
+        <input type="radio" name="bulk_dep_bankline" value="${esc(l.id)}" onchange="App._onBulkDepBankLineChange()" style="margin-top:2px" />
+        <span style="flex:1;min-width:0">
+          <span style="font-size:13px;font-weight:700;color:var(--success,#2e7d32)">↑ ${fmt(l.amount)}</span>
+          <span style="font-size:12px;color:var(--text2);margin-left:6px">${fmtDate(l.date)}</span>
+          ${l.narration?`<div style="font-size:11px;color:var(--text3);word-break:break-word">${esc(l.narration)}</div>`:''}
+        </span>
+      </label>`).join('')}
+      <label style="display:flex;gap:8px;align-items:center;padding:9px 10px;border:1px solid var(--border);border-radius:8px;cursor:pointer">
+        <input type="radio" name="bulk_dep_bankline" value="" onchange="App._onBulkDepBankLineChange()" checked />
+        <span style="font-size:12px;color:var(--text2)">No match — upload a slip photo below</span>
+      </label>
+    </div>`:''}
+    <div class="form-group" id="bulk_dep_photo_group">
       <label class="form-label">Photo of Deposit Slip / Receipt <span style="color:var(--danger)">*</span></label>
       <div style="font-size:11px;color:var(--text2);margin-bottom:8px">Upload a clear photo of the deposit slip. AI will verify the amount and extract the teller/reference number automatically.</div>
       <input type="file" id="bulk_dep_photo" accept="image/*" class="form-input" style="padding:6px" onchange="App._previewDepPhoto(this,'bulk_dep_photo_preview')" />
@@ -8588,6 +8611,22 @@ async function confirmBulkDeposit(){
 }
 
 
+// Bulk deposit: choosing a matching bank statement line hides the slip upload and dates the
+// deposit as the bank saw it. "No match" brings the required photo field back.
+function _onBulkDepBankLineChange(){
+  const id = document.querySelector('input[name="bulk_dep_bankline"]:checked')?.value || '';
+  const grp = document.getElementById('bulk_dep_photo_group');
+  if(grp) grp.style.display = id ? 'none' : '';
+  if(id){
+    const line = (state._bulkDepositBankLines||[]).find(l=>l.id===id);
+    const dateEl = document.getElementById('bulk_dep_date');
+    if(line && dateEl){
+      const d = String(line.date||'').slice(0,10);
+      if(d && (!dateEl.max || d <= dateEl.max)) dateEl.value = d;
+    }
+  }
+}
+
 async function submitBulkDeposit(btn=null){
   if(!canAction('income_deposit')){ showAlert('You do not have permission to record deposits.','danger'); return; }
   if(state._bulkDepositInProgress){ showAlert('Deposit is already being processed. Please wait.','warn'); return; }
@@ -8595,17 +8634,21 @@ async function submitBulkDeposit(btn=null){
   const ref       = document.getElementById('bulk_dep_ref')?.value?.trim();
   const date      = document.getElementById('bulk_dep_date')?.value;
   const photoFile = document.getElementById('bulk_dep_photo')?.files?.[0];
+  const bankLineId = document.querySelector('input[name="bulk_dep_bankline"]:checked')?.value || '';
   if(!date){ showAlert('Please enter the deposit date.','danger'); return; }
-  if(!photoFile){ showAlert('Please upload a photo of the deposit slip or receipt. This is required for AI verification.','danger'); return; }
+  if(!bankLineId && !photoFile){ showAlert('Please upload a photo of the deposit slip or receipt, or select the matching bank statement line above.','danger'); return; }
   const cashToDeposit = state._bulkDepositCashBalance || 0;
   if(cashToDeposit < 0.5){ showAlert('No cash to deposit.','warn'); return; }
   state._bulkDepositInProgress = true;
   const restore = setBtnLoading(btn, 'Saving…');
   try {
     let photoData = '';
-    if(photoFile){
+    if(photoFile && !bankLineId){
       photoData = await compressPhoto(photoFile, 1200, 0.75);
     }
+    // A deposit matched to a bank statement line is verified by the statement itself.
+    const depStatus = bankLineId ? 'verified' : 'pending';
+    const depositIds = [];
     // Re-fetch fresh data to build accurate income-record distribution
     const [allIncome, allCashTx, remRatesData, allExpensesSD, allPettySD, allRemsSD, allSatFundsSD] = await Promise.all([DB.getIncome(), DB.getCashTransactions(), getRemRates(), DB.getExpenses(), DB.getPetty(), DB.getRemittances(), DB.getSatelliteFunds()]);
     const remRates = remRatesData.rates || DEFAULT_REMITTANCE_RATES;
@@ -8632,23 +8675,42 @@ async function submitBulkDeposit(btn=null){
     for(const item of incomeItems){
       if(amountLeft < 0.5) break;
       const depositAmt = Math.min(item.remaining, amountLeft);
-      await DB.addCashTransaction({ type:'cash_deposit', incomeRef:item.id, cashCycleIncomeRef:'', amount:depositAmt, depositMethod:method, reference:ref||'', photoData, date, recordedBy:state.user?.name, groupId, verificationStatus:'pending' });
+      const savedDep = await DB.addCashTransaction({ type:'cash_deposit', incomeRef:item.id, cashCycleIncomeRef:'', amount:depositAmt, depositMethod:method, reference:ref||'', photoData, date, recordedBy:state.user?.name, groupId, verificationStatus:depStatus });
+      if(savedDep?.id) depositIds.push(savedDep.id);
       amountLeft -= depositAmt;
       recordCount++;
     }
     // Any remainder comes from bank-withdrawal funds not tied to income records
     if(amountLeft > 0.5){
-      await DB.addCashTransaction({ type:'cash_deposit', incomeRef:'', cashCycleIncomeRef:'', amount:amountLeft, depositMethod:method, reference:ref||'', photoData, date, recordedBy:state.user?.name, description:'Cash deposit (bank withdrawal funds)', groupId, verificationStatus:'pending' });
+      const savedRest = await DB.addCashTransaction({ type:'cash_deposit', incomeRef:'', cashCycleIncomeRef:'', amount:amountLeft, depositMethod:method, reference:ref||'', photoData, date, recordedBy:state.user?.name, description:'Cash deposit (bank withdrawal funds)', groupId, verificationStatus:depStatus });
+      if(savedRest?.id) depositIds.push(savedRest.id);
       recordCount++;
     }
-    const refLabel = ref || (photoData ? '(photo uploaded)' : '—');
-    DB.addAudit('cash_deposited',`Cash deposit: ${fmt(cashToDeposit)} via ${method?.replace(/_/g,' ')||'—'} — Ref: ${refLabel}`,state.user?.name);
+    // Tie the statement line to these deposit records so it leaves "Unrecorded" and can
+    // never be matched to anything else. A failed link leaves the deposit standing — the
+    // line can still be linked by hand on the Reconciliation tab.
+    let bankLineLinked = false;
+    if(bankLineId && depositIds.length){
+      try {
+        await DB.resolveBankReconEntry(bankLineId, { chosenRefs: depositIds.map(id=>({sourceTable:'cash_transactions', sourceId:id})) });
+        bankLineLinked = true;
+      } catch(linkErr) { /* deposit stands; link by hand on the Reconciliation tab */ }
+    }
+    const refLabel = ref || (photoData ? '(photo uploaded)' : bankLineId ? '(bank statement match)' : '—');
+    DB.addAudit('cash_deposited',`Cash deposit: ${fmt(cashToDeposit)} via ${method?.replace(/_/g,' ')||'—'} — Ref: ${refLabel}${bankLineId?' — matched to bank statement line, no slip uploaded':''}`,state.user?.name);
     DB.addNotification('Cash Deposited',`${fmt(cashToDeposit)} deposited to bank${ref?` (Ref: ${ref})`:''}`,'success');
     delete state._bulkDepositPending;
     delete state._bulkDepositCashBalance;
     delete state._bulkDepositInProgress;
+    delete state._bulkDepositBankLines;
     closeModal();
-    showAlert(`${fmt(cashToDeposit)} deposit recorded — ⏳ AI is verifying the receipt on the server. Cash will move to bank once verified.`, 'info');
+    if(bankLineId){
+      showAlert(bankLineLinked
+        ? `✅ ${fmt(cashToDeposit)} deposit recorded and matched to the bank statement line — no slip needed.`
+        : `${fmt(cashToDeposit)} deposit recorded against the bank statement. The statement line could not be linked automatically — open the Reconciliation tab to link it.`, bankLineLinked?'success':'warn');
+    } else {
+      showAlert(`${fmt(cashToDeposit)} deposit recorded — ⏳ AI is verifying the receipt on the server. Cash will move to bank once verified.`, 'info');
+    }
     if(state.page==='bank') renderBank(); else renderIncome();
     // Trigger ONE group verification for the entire bulk deposit
     if(photoData && groupId){
@@ -22749,7 +22811,7 @@ return {
   attendancePeriodReport, attConfirmSubmitFurther, attSubmitFurther, attPrint,
   onMonthChange, setIncomeTab, setBudgetMonth, toggleLineExpenses, toggleBudgetBreakdown, openBudgetBreakdown, generateBudget, rebuildBudgetPlan, acceptBudgetPlan, reopenBudgetPlan, editBudgetPlan, saveBudgetPlan, cancelBudgetEdit, budgetEditRecalc, budgetEditRemoveLine, budgetEditAddLine, checkBudgetAfford, toggleBudgetKnownBillsEditor, budgetKnownBillAdd, budgetKnownBillRemove, budgetKnownBillsUseSuggestion, saveBudgetKnownBills, showIncomeForm, updateIncomeTotal, updateIncomeCashBreakdown, addBankTransferRow, updateBankTransferTotal, retryDepositVerification, manuallyApproveDeposit, correctDepositAmount, submitDepositCorrection, deleteDepositRecord, submitIncome,
   showOtherIncomeForm, submitOtherIncome,
-  viewIncome, showCashPoolModal, confirmDeleteIncome, submitDeleteIncome, _previewDepPhoto, correctIncomeDeposit, reconcileCashWithAccountant, submitReconcileCash, confirmDeposit, submitCashDeposit, confirmBulkDeposit, submitBulkDeposit, showRemittancePaymentModal, setRemHistPage, _remHistoryPage: remHistoryPage, _rrrRoundingLine: rrrRoundingLine, submitRemittance, showRemCutoffModal, saveRemCutoffDates, toggleRemCutoff, onRemDatesChange, onRemMethodChange, onRemReceiptPicked, onRemReceiptChange, _remReceiptPlan: remReceiptPlan, onRemSplitChange, onAreaTotalChange, toggleRemShareAdjust, gotoSatellitePool, printRemittanceReport, shareRemittanceReport, approveRemittance, deleteRemittance,
+  viewIncome, showCashPoolModal, confirmDeleteIncome, submitDeleteIncome, _previewDepPhoto, correctIncomeDeposit, reconcileCashWithAccountant, submitReconcileCash, confirmDeposit, submitCashDeposit, confirmBulkDeposit, submitBulkDeposit, _onBulkDepBankLineChange, showRemittancePaymentModal, setRemHistPage, _remHistoryPage: remHistoryPage, _rrrRoundingLine: rrrRoundingLine, submitRemittance, showRemCutoffModal, saveRemCutoffDates, toggleRemCutoff, onRemDatesChange, onRemMethodChange, onRemReceiptPicked, onRemReceiptChange, _remReceiptPlan: remReceiptPlan, onRemSplitChange, onAreaTotalChange, toggleRemShareAdjust, gotoSatellitePool, printRemittanceReport, shareRemittanceReport, approveRemittance, deleteRemittance,
   showForgivenessCorrection, submitForgivenessCorrection, reviewForgivenessCorrection, decideForgivenessCorrection,
   showForgiveLoan, submitForgiveness, reviewForgiveness, decideForgiveness,
   showLoans, showLoanForm, submitLoan, acknowledgeLoan, acknowledgeLoanRepayment, showRejectLoan, submitRejectLoan, showLoanRepaymentForm, submitLoanRepayment, viewLoanReceipt,
