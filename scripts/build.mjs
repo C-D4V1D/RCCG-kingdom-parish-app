@@ -62,7 +62,7 @@ export async function prepareJS(rel) {
     const pool = (await readFile(join(ROOT, 'src/js/cash-pool.js'), 'utf8')).replace(/^export function /gm, 'function ');
     src = src.replace(/^import \{[^}]+\} from '\.\/cash-pool\.js';\n/m, '');
     // The helper has private names that also exist in the app. Scope it separately.
-    src = "const {computeAccountantCashPool, accountantLoanCashMovements} = (() => {\n" + pool + "\nreturn {computeAccountantCashPool, accountantLoanCashMovements};})();\n" + src;
+    src = "const {computeAccountantCashPool, accountantLoanCashMovements, matchingBankDepositLines} = (() => {\n" + pool + "\nreturn {computeAccountantCashPool, accountantLoanCashMovements, matchingBankDepositLines};})();\n" + src;
   }
 
   return src;
