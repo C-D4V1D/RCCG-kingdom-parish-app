@@ -4327,7 +4327,7 @@ async function handleInit(DB) {
     // with very similar accuracy on typical meeting-room speech. The
     // Settings UI exposes the full transcribe model for tougher audio.
     ai_transcription_model: 'gpt-4o-mini-transcribe',
-    ai_ocr_model: 'gpt-5-mini',
+    ai_ocr_model: 'gpt-6-luna',
     kpsc_partnership_types: JSON.stringify([
       { key: 'gods_kingdom_partner', label: "God's Kingdom Partner" },
       { key: 'covenant_partner', label: 'Covenant Partner' },
@@ -7420,7 +7420,7 @@ async function callBudgetAdvisorJson(DB, env, prompt, fallbackValue) {
           response_format: { type: 'json_object' },
           // temperature 0.2: keep the advisor's most consistent mode so pressing
           // Regenerate doesn't swing the wording each time. DeepSeek only —
-          // OpenAI's gpt-5-mini fallback rejects custom temperatures.
+          // OpenAI's gpt-6-luna fallback rejects custom temperatures.
           temperature: 0.2,
         }),
       });
@@ -7446,7 +7446,7 @@ async function callBudgetAdvisorJson(DB, env, prompt, fallbackValue) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + openaiKey },
         body: JSON.stringify({
-          model: 'gpt-5-mini',
+          model: 'gpt-6-luna',
           response_format: { type: 'json_object' },
           messages: [{ role: 'user', content: prompt }],
         }),
@@ -7457,7 +7457,7 @@ async function callBudgetAdvisorJson(DB, env, prompt, fallbackValue) {
       let parsed = null;
       try { parsed = JSON.parse(raw); } catch { parsed = null; }
       if (parsed && typeof parsed === 'object') {
-        return { provider: 'openai', model: 'gpt-5-mini', data: parsed, usable: true };
+        return { provider: 'openai', model: 'gpt-6-luna', data: parsed, usable: true };
       }
       errors.push('OpenAI: reply was not valid JSON');
     } catch (error) {
@@ -11520,8 +11520,8 @@ async function ocrHandwrittenNotes(env, data, DB) {
   const mimeType = String(data?.mimeType || 'image/jpeg').trim();
   if (!imageBase64) return err('imageBase64 is required', 400);
 
-  // Read the configured vision/OCR model from settings (defaults to gpt-4o).
-  let ocrModel = 'gpt-5-mini';
+  // Read the configured vision/OCR model from settings (defaults to gpt-6-luna).
+  let ocrModel = 'gpt-6-luna';
   try {
     const sr = await DB.prepare(`SELECT value FROM settings WHERE key='ai_ocr_model'`).first();
     if (sr?.value) ocrModel = String(sr.value).trim();
