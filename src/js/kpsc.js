@@ -8984,6 +8984,161 @@ async function ackEmailIngestAttention(lastActivityAt) {
   await renderFinance(document.getElementById('kpsc-main'));
 }
 
+// ── "WHERE THE MONEY IS": bank + cash not yet deposited + investment + money owed,
+// reconciled against the portal's all-time ledger balance. Finance managers see it;
+// only bank signatories (canConfirmIncome) can edit. Each source loads on its own so
+// one failure shows "Not available" without breaking the rest of the Finance page.
+
+async function _safeGet(path) {
+  try { const r = await apiGet(path); return r?.error ? null : r; } catch { return null; }
+}
+
+async function loadMoneyPosition(reviewPromise) {
+  const [bank, holdings] = await Promise.all([_safeGet('kpsc-bank-position'), _safeGet('kpsc-holdings')]);
+  try { await reviewPromise; } catch { /* handled by the review card */ }
+  S.moneyPosition = { bank, holdings: Array.isArray(holdings) ? holdings : null, review: S.incomeReview?.loaded ? S.incomeReview : null };
+  const mount = document.getElementById('kf-money-position-mount');
+  if (mount) mount.innerHTML = renderMoneyPosition();
+}
+
+function _moneyCard(label, valueHtml, subHtml, editHtml = '', extraHtml = '') {
+  return `<div class="k-stat">
+      <div class="k-stat-val" style="color:var(--navy)">${valueHtml}</div>
+      ${subHtml ? `<div class="k-stat-sub">${subHtml}</div>` : ''}
+      <div class="k-stat-lbl">${label}</div>
+      ${extraHtml}${editHtml}
+    </div>`;
+}
+
+function renderMoneyPosition() {
+  const mp = S.moneyPosition || {};
+  const canEdit = canConfirmIncome();
+  const na = '<span style="color:var(--text3)">Not available</span>';
+  const editBtn = fn => canEdit ? `<button class="kbtn kbtn-sm kbtn-ghost" style="margin-top:6px" onclick="Kpsc.${fn}">Edit</button>` : '';
+
+  const bankBal = mp.bank && mp.bank.bankBalance != null ? Number(mp.bank.bankBalance) : null;
+  const bankSub = !mp.bank ? '' : bankBal == null ? 'No bank alert or balance yet'
+    : `as of ${esc(fmtDate(String(mp.bank.bankBalanceAt || '').slice(0, 10)))} · ${mp.bank.source === 'manual' ? 'entered by hand' : 'from bank alert'}`;
+  const cash = mp.review ? Number(mp.review.cashInHandTotal || 0) : null;
+  const sumKind = kind => mp.holdings ? mp.holdings.filter(h => h.kind === kind).reduce((s, h) => s + Number(h.amount || 0), 0) : null;
+  const invest = sumKind('investment');
+  const owed = sumKind('debt');
+  const debtRows = (mp.holdings || []).filter(h => h.kind === 'debt');
+  const debtList = debtRows.length ? `<div style="font-size:12px;color:var(--text2);margin-top:6px;text-align:left;line-height:1.6">${
+    debtRows.map(h => `${esc(h.label || 'Unnamed')}: ${fmtNaira(h.amount)}`).join('<br>')}</div>` : '';
+
+  const parts = [bankBal, cash, invest, owed];
+  const total = parts.every(v => v != null) ? parts.reduce((a, b) => a + b, 0) : null;
+  const ledger = Number(S.financeAllTimeBalance || 0);
+  let recon = na;
+  if (total != null) {
+    const diff = ledger - total;
+    recon = Math.abs(diff) < 1 ? '<span style="color:var(--green)">Matches</span>'
+      : `<span style="color:var(--red);font-size:14px">Portal records ${fmtNaira(Math.abs(diff))} ${diff > 0 ? 'more' : 'less'} than the money we have</span>`;
+  }
+
+  return `
+    <div class="k-section-hdr"><h2>Where the money is</h2></div>
+    <div class="k-dash-stats kf-stat-6">
+      ${_moneyCard('Bank balance', !mp.bank ? na : bankBal == null ? 'Not set' : fmtNaira(bankBal), bankSub, editBtn('openBankBalanceModal()'))}
+      ${_moneyCard('Cash not yet deposited', cash == null ? na : fmtNaira(cash), '')}
+      ${_moneyCard('Investment', invest == null ? na : fmtNaira(invest), '', mp.holdings ? editBtn("openHoldingsModal('investment')") : '')}
+      ${_moneyCard('Money owed to KPSC', owed == null ? na : fmtNaira(owed), '', mp.holdings ? editBtn("openHoldingsModal('debt')") : '', debtList)}
+      ${_moneyCard('Total money', total == null ? na : fmtNaira(total), 'bank + cash + investment + owed')}
+      ${_moneyCard('Reconciliation', recon, `Portal ledger balance ${fmtNaira(ledger)}`)}
+    </div>`;
+}
+
+function _closeMoneyModal() { document.getElementById('kf-money-modal')?.remove(); }
+
+function _openMoneyModal(title, bodyHtml) {
+  _closeMoneyModal();
+  const modal = document.createElement('div');
+  modal.id = 'kf-money-modal';
+  modal.className = 'k-modal-overlay';
+  modal.innerHTML = `
+    <div class="k-modal" style="max-width:520px">
+      <div class="k-modal-hdr">
+        <span class="k-modal-title">${esc(title)}</span>
+        <button class="kbtn kbtn-sm kbtn-ghost" onclick="Kpsc.closeMoneyModal()">✕</button>
+      </div>
+      <div class="k-modal-body">${bodyHtml}</div>
+    </div>`;
+  modal.addEventListener('click', e => { if (e.target === modal) modal.remove(); });
+  document.body.appendChild(modal);
+}
+
+function openBankBalanceModal() {
+  const cur = S.moneyPosition?.bank?.bankBalance;
+  _openMoneyModal('Enter bank balance', `
+    <label class="k-label">Balance (₦)</label>
+    <input id="kf-bank-bal" type="number" step="0.01" class="k-input" value="${cur != null ? esc(String(cur)) : ''}" />
+    <label class="k-label" style="margin-top:10px">As of</label>
+    <input id="kf-bank-asof" type="date" class="k-input" value="${new Date().toISOString().slice(0, 10)}" />
+    <p class="k-hint">A newer bank alert will replace this figure automatically.</p>
+    <div style="display:flex;gap:8px;margin-top:16px">
+      <button class="kbtn" style="flex:1;justify-content:center" onclick="Kpsc.closeMoneyModal()">Cancel</button>
+      <button class="kbtn kbtn-primary" style="flex:2;justify-content:center" onclick="Kpsc.saveBankBalance(this)">Save</button>
+    </div>`);
+}
+
+async function saveBankBalance(btn) {
+  const balance = document.getElementById('kf-bank-bal')?.value;
+  const asOf = document.getElementById('kf-bank-asof')?.value;
+  if (balance === '' || balance == null) { showToast('Enter the balance', 'warn'); return; }
+  btn.disabled = true;
+  const res = await apiPost('kpsc-bank-balance', { balance: Number(balance), as_of: asOf }).catch(() => null);
+  btn.disabled = false;
+  if (!res || res.error) { showToast(res?.error || 'Could not save', 'error'); return; }
+  _closeMoneyModal();
+  showToast('Bank balance saved', 'success');
+  loadMoneyPosition();
+}
+
+function openHoldingsModal(kind) {
+  const rows = (S.moneyPosition?.holdings || []).filter(h => h.kind === kind);
+  const row = h => {
+    const id = h ? h.id : 'new';
+    return `<div style="display:grid;grid-template-columns:2fr 1fr;gap:6px;margin-bottom:6px">
+        <input id="kfh-label-${id}" class="k-input" placeholder="${kind === 'debt' ? 'Who owes it' : 'What it is invested in'}" value="${esc(h?.label || '')}" />
+        <input id="kfh-amount-${id}" type="number" min="0" step="0.01" class="k-input" placeholder="Amount ₦" value="${h ? esc(String(h.amount)) : ''}" />
+        <input id="kfh-note-${id}" class="k-input" style="grid-column:1/3" placeholder="Note (optional)" value="${esc(h?.note || '')}" />
+      </div>
+      <div style="display:flex;gap:6px;margin-bottom:14px">
+        <button class="kbtn kbtn-sm kbtn-primary" onclick="Kpsc.saveHolding('${kind}','${id}',this)">${h ? 'Save' : '+ Add'}</button>
+        ${h ? `<button class="kbtn kbtn-sm kbtn-ghost" onclick="Kpsc.removeHolding('${id}',this)">Remove</button>` : ''}
+      </div>`;
+  };
+  _openMoneyModal(kind === 'debt' ? 'Money owed to KPSC' : 'Investment',
+    rows.map(row).join('') + `<div class="k-label">Add new</div>` + row(null));
+}
+
+async function saveHolding(kind, id, btn) {
+  const v = f => document.getElementById(`kfh-${f}-${id}`)?.value ?? '';
+  const amount = v('amount');
+  if (amount === '' || Number(amount) < 0) { showToast('Enter an amount of 0 or more', 'warn'); return; }
+  btn.disabled = true;
+  const body = { kind, label: v('label'), amount: Number(amount), note: v('note') };
+  if (id !== 'new') body.id = id;
+  const res = await apiPost('kpsc-holdings', body).catch(() => null);
+  btn.disabled = false;
+  if (!res || res.error) { showToast(res?.error || 'Could not save', 'error'); return; }
+  showToast('Saved', 'success');
+  await loadMoneyPosition();
+  openHoldingsModal(kind);
+}
+
+async function removeHolding(id, btn) {
+  const h = (S.moneyPosition?.holdings || []).find(x => x.id === id);
+  if (!confirm(`Remove "${h?.label || 'this row'}"?`)) return;
+  btn.disabled = true;
+  const res = await apiPost('kpsc-holdings-delete', { id }).catch(() => null);
+  btn.disabled = false;
+  if (!res || res.error) { showToast(res?.error || 'Could not remove', 'error'); return; }
+  await loadMoneyPosition();
+  if (h) openHoldingsModal(h.kind);
+}
+
 async function renderFinance(main) {
   const year = S.financeYear;
   const month = S.financeMonth;
@@ -9044,6 +9199,9 @@ async function renderFinance(main) {
   S.financeBalance = currentBalance;
   S.financeBalanceIsCurrentPeriod = isCurrentPeriod;
   const availableForProjects = currentBalance - minimumBalance;
+  // All-time ledger balance, whatever period is selected — used by "Where the money is".
+  S.financeAllTimeBalance = S.allFinanceEntries.reduce((s, e) =>
+    s + (e.entryType === 'income' ? 1 : e.entryType === 'expense' ? -1 : 0) * Number(e.amount || 0), 0);
   const yearOpts = [nowYear, nowYear-1, nowYear-2].map(y => `<option value="${y}" ${year===y?'selected':''}>${y}</option>`).join('');
   const monthOpts = [0,1,2,3,4,5,6,7,8,9,10,11,12].map(m =>
     `<option value="${m}" ${month===m?'selected':''}>${m===0?'All Months':monthName(m)}</option>`
@@ -9100,6 +9258,8 @@ async function renderFinance(main) {
       </div>
 
       ${renderEmailIngestStatusCard(ingestLogRes)}
+
+      ${canManage ? '<div id="kf-money-position-mount"></div>' : ''}
 
       ${canManage ? '<div id="k-income-review-mount"></div>' : ''}
 
@@ -9170,7 +9330,7 @@ async function renderFinance(main) {
       </details>` : ''}
 
     </div>`;
-  if (canManage) loadIncomeReview(); // refresh embedded card after finance page loads
+  if (canManage) loadMoneyPosition(loadIncomeReview()); // refresh embedded cards after finance page loads
 }
 
 async function openFinanceModal(entryToEdit = null) {
@@ -18665,6 +18825,12 @@ window.Kpsc = {
   closeFinanceModal,
   saveFinanceEntry,
   ackEmailIngestAttention,
+  openBankBalanceModal,
+  saveBankBalance,
+  openHoldingsModal,
+  saveHolding,
+  removeHolding,
+  closeMoneyModal: _closeMoneyModal,
   updateFinanceCategoryOptions,
   onFinanceCategoryChange,
   scanReceiptPhoto,

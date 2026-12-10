@@ -24,6 +24,7 @@ import { deliverMonthEndEvent, monthEndConfigured, actionButtonPeople, postSunda
 import { dublinToday, cutoffSignalMarkerKey, decideCutoffSignal, missingSundays } from '../_lib/cutoff-date-signal.js';
 import { planReceipt, checkRead } from '../_lib/receipt-record.js';
 import { planSatAlign, applyPlanToList, undoFromList } from '../_lib/sat-align.js';
+import { matchKpscAlerts } from '../_lib/kpsc-match.js';
 import {
   backupDatabases, buildFullBackup, restoreTableChunk,
   timeTravelBookmark, timeTravelConfigured, timeTravelRestore, timeTravelDatabaseIds, PRODUCTION_HOST,
@@ -49,6 +50,38 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Headers': 'Content-Type, X-KPSC-Session, Authorization, X-Automation-Key',
   'Access-Control-Expose-Headers': 'X-Finance-Token',
 };
+
+const KPSC_POSITION_DDL = [
+  `CREATE TABLE IF NOT EXISTS kpsc_holdings (
+      id          TEXT PRIMARY KEY,
+      kind        TEXT NOT NULL,
+      label       TEXT DEFAULT '',
+      amount      REAL NOT NULL DEFAULT 0,
+      note        TEXT DEFAULT '',
+      created_by  TEXT DEFAULT '',
+      created_at  TEXT DEFAULT (datetime('now')),
+      updated_by  TEXT DEFAULT '',
+      updated_at  TEXT DEFAULT '',
+      deleted_at  TEXT DEFAULT ''
+    )`,
+  `CREATE TABLE IF NOT EXISTS kpsc_bank_alerts (
+      id            TEXT PRIMARY KEY,
+      message_id    TEXT UNIQUE,
+      alert_at      TEXT NOT NULL,
+      direction     TEXT NOT NULL,
+      amount        REAL NOT NULL,
+      narration     TEXT DEFAULT '',
+      balance_after REAL,
+      created_at    TEXT DEFAULT (datetime('now'))
+    )`,
+  `CREATE TABLE IF NOT EXISTS kpsc_bank_balance_manual (
+      id          TEXT PRIMARY KEY,
+      balance     REAL NOT NULL,
+      as_of       TEXT NOT NULL,
+      entered_by  TEXT DEFAULT '',
+      created_at  TEXT DEFAULT (datetime('now'))
+    )`,
+];
 
 // ── KPSC ROLE GROUPS ────────────────────────────────────────────────
 const KPSC_WRITE_ROLES    = ['acting_chairman', 'general_secretary', 'financial_secretary', 'treasurer', 'it_admin'];
@@ -3265,6 +3298,38 @@ async function routeApiRequest(context, { DB, url, method, path, parts, route, p
       return await depositKpscCashForHolder(DB, body, auth);
     }
 
+    // ── "Where the money is": investments / money owed, bank position, alert matches ──
+    if (route === 'kpsc-holdings' && method === 'GET') {
+      const auth = await requireKpscRole(DB, request, KPSC_FINANCE_ROLES);
+      if (auth instanceof Response) return auth;
+      return await listKpscHoldings(DB);
+    }
+    if (route === 'kpsc-holdings' && method === 'POST') {
+      const auth = await requireKpscRole(DB, request, KPSC_INCOME_REVIEW_ROLES);
+      if (auth instanceof Response) return auth;
+      return await saveKpscHolding(DB, body, auth);
+    }
+    if (route === 'kpsc-holdings-delete' && method === 'POST') {
+      const auth = await requireKpscRole(DB, request, KPSC_INCOME_REVIEW_ROLES);
+      if (auth instanceof Response) return auth;
+      return await deleteKpscHolding(DB, body, auth);
+    }
+    if (route === 'kpsc-bank-position' && method === 'GET') {
+      const auth = await requireKpscRole(DB, request, KPSC_FINANCE_ROLES);
+      if (auth instanceof Response) return auth;
+      return await getKpscBankPosition(DB);
+    }
+    if (route === 'kpsc-bank-balance' && method === 'POST') {
+      const auth = await requireKpscRole(DB, request, KPSC_INCOME_REVIEW_ROLES);
+      if (auth instanceof Response) return auth;
+      return await saveKpscManualBankBalance(DB, body, auth);
+    }
+    if (route === 'kpsc-alert-matches' && method === 'GET') {
+      const auth = await requireKpscRole(DB, request, KPSC_FINANCE_ROLES);
+      if (auth instanceof Response) return auth;
+      return await getKpscAlertMatches(DB);
+    }
+
     // ── /api/kpsc-cash-reassign  (POST — reassign a lot to a different holder) ──
     if (route === 'kpsc-cash-reassign' && method === 'POST') {
       const auth = await requireKpscRole(DB, request, KPSC_FINANCE_ROLES);
@@ -4007,6 +4072,8 @@ async function handleInit(DB) {
       error_detail     TEXT DEFAULT '',
       created_at       TEXT DEFAULT (datetime('now'))
     )`,
+    // "Where the money is" (KPSC Finance): investments/debts, every bank alert, manual balance.
+    ...KPSC_POSITION_DDL,
     `CREATE TABLE IF NOT EXISTS bank_balance_snapshots (
       id          TEXT PRIMARY KEY,
       date        TEXT NOT NULL,
@@ -8722,6 +8789,114 @@ async function reassignCashHolder(DB, data, auth) {
   if (!existing) return err('Payment not found or already deposited', 404);
   await DB.prepare(`UPDATE kpsc_finance_entries SET cash_holder=? WHERE id=?`).bind(newHolder, paymentId).run();
   return ok({ id: paymentId, holder: newHolder });
+}
+
+// ── "Where the money is" ─────────────────────────────────────────────
+// Tables are created by /api/init too; this covers a session signed in before deploy.
+let _kpscPositionTablesEnsured = false;
+async function ensureKpscPositionTables(DB) {
+  if (_kpscPositionTablesEnsured) return;
+  for (const sql of KPSC_POSITION_DDL) await DB.prepare(sql).run();
+  _kpscPositionTablesEnsured = true;
+}
+
+// Lagos wall-clock time (UTC+1), the same clock FirstBank alerts are stamped in.
+const lagosNowIso = () => new Date(Date.now() + 3600e3).toISOString().slice(0, 19);
+
+async function listKpscHoldings(DB) {
+  await ensureKpscPositionTables(DB);
+  const { results } = await DB.prepare(
+    `SELECT id, kind, label, amount, note, created_by, created_at, updated_by, updated_at
+     FROM kpsc_holdings WHERE COALESCE(deleted_at,'')='' ORDER BY kind, created_at`
+  ).all();
+  return ok((results || []).map(r => ({
+    id: r.id, kind: r.kind, label: r.label || '', amount: Number(r.amount || 0), note: r.note || '',
+    createdBy: r.created_by || '', createdAt: r.created_at || '', updatedBy: r.updated_by || '', updatedAt: r.updated_at || '',
+  })));
+}
+
+async function saveKpscHolding(DB, data, auth) {
+  await ensureKpscPositionTables(DB);
+  const kind = String(data?.kind || '').trim();
+  const label = String(data?.label || '').trim().slice(0, 200);
+  const note = String(data?.note || '').trim().slice(0, 500);
+  const amount = Number(data?.amount);
+  if (kind !== 'investment' && kind !== 'debt') return err("kind must be 'investment' or 'debt'", 400);
+  if (data?.amount === '' || data?.amount == null || !Number.isFinite(amount) || amount < 0) return err('amount must be 0 or more', 400);
+  const id = String(data?.id || '').trim();
+  if (id) {
+    const res = await DB.prepare(
+      `UPDATE kpsc_holdings SET kind=?, label=?, amount=?, note=?, updated_by=?, updated_at=datetime('now')
+       WHERE id=? AND COALESCE(deleted_at,'')=''`
+    ).bind(kind, label, amount, note, auth.name, id).run();
+    if (!(res?.meta?.changes ?? res?.changes)) return err('Holding not found', 404);
+    return ok({ id, kind, label, amount, note });
+  }
+  const newHoldingId = newId('khd');
+  await DB.prepare(
+    `INSERT INTO kpsc_holdings (id,kind,label,amount,note,created_by) VALUES (?,?,?,?,?,?)`
+  ).bind(newHoldingId, kind, label, amount, note, auth.name).run();
+  return ok({ id: newHoldingId, kind, label, amount, note });
+}
+
+async function deleteKpscHolding(DB, data, auth) {
+  await ensureKpscPositionTables(DB);
+  const id = String(data?.id || '').trim();
+  if (!id) return err('id is required', 400);
+  const res = await DB.prepare(
+    `UPDATE kpsc_holdings SET deleted_at=datetime('now'), updated_by=? WHERE id=? AND COALESCE(deleted_at,'')=''`
+  ).bind(auth.name, id).run();
+  if (!(res?.meta?.changes ?? res?.changes)) return err('Holding not found', 404);
+  return ok({ id, deleted: true });
+}
+
+async function getKpscBankPosition(DB) {
+  await ensureKpscPositionTables(DB);
+  const [alertRow, manualRow, recent] = await Promise.all([
+    DB.prepare(`SELECT alert_at, balance_after FROM kpsc_bank_alerts WHERE balance_after IS NOT NULL ORDER BY alert_at DESC, created_at DESC LIMIT 1`).first(),
+    DB.prepare(`SELECT balance, as_of FROM kpsc_bank_balance_manual ORDER BY as_of DESC, created_at DESC LIMIT 1`).first(),
+    DB.prepare(`SELECT id, alert_at, direction, amount, narration, balance_after FROM kpsc_bank_alerts ORDER BY alert_at DESC, created_at DESC LIMIT 30`).all(),
+  ]);
+  let bankBalance = null, bankBalanceAt = null, source = null;
+  if (alertRow) { bankBalance = Number(alertRow.balance_after); bankBalanceAt = alertRow.alert_at; source = 'alert'; }
+  if (manualRow && (!alertRow || String(manualRow.as_of) > String(alertRow.alert_at))) {
+    bankBalance = Number(manualRow.balance); bankBalanceAt = manualRow.as_of; source = 'manual';
+  }
+  return ok({
+    bankBalance, bankBalanceAt, source,
+    recentAlerts: (recent?.results || []).map(r => ({
+      id: r.id, alertAt: r.alert_at, direction: r.direction, amount: Number(r.amount || 0),
+      narration: r.narration || '', balanceAfter: r.balance_after == null ? null : Number(r.balance_after),
+    })),
+  });
+}
+
+async function saveKpscManualBankBalance(DB, data, auth) {
+  await ensureKpscPositionTables(DB);
+  const balance = Number(data?.balance);
+  if (data?.balance === '' || data?.balance == null || !Number.isFinite(balance)) return err('balance must be a number', 400);
+  let asOf = String(data?.as_of || '').trim();
+  const now = lagosNowIso();
+  if (!asOf) asOf = now;
+  else if (/^\d{4}-\d{2}-\d{2}$/.test(asOf)) asOf = asOf === now.slice(0, 10) ? now : `${asOf}T23:59:59`;
+  else if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(asOf)) return err('as_of must be a date (YYYY-MM-DD)', 400);
+  const id = newId('kbm');
+  await DB.prepare(`INSERT INTO kpsc_bank_balance_manual (id,balance,as_of,entered_by) VALUES (?,?,?,?)`)
+    .bind(id, balance, asOf.slice(0, 19), auth.name).run();
+  return ok({ id, balance, asOf: asOf.slice(0, 19) });
+}
+
+// Read-only preview: proposes matches, never confirms or changes anything.
+async function getKpscAlertMatches(DB) {
+  await ensureKpscPositionTables(DB);
+  const { results } = await DB.prepare(
+    `SELECT id, alert_at, direction, amount, narration FROM kpsc_bank_alerts WHERE alert_at >= ? ORDER BY alert_at DESC`
+  ).bind(new Date(Date.now() - 60 * 86400e3).toISOString().slice(0, 10)).all();
+  const alerts = (results || []).map(r => ({ id: r.id, alertAt: r.alert_at, direction: r.direction, amount: Number(r.amount || 0), narration: r.narration || '' }));
+  const review = await (await getKpscIncomeReview(DB)).json();
+  const proposals = matchKpscAlerts(alerts, review.pendingConfirmation || [],
+    (review.holders || []).map(h => ({ name: h.name, inHand: h.inHand })));
+  return ok({ alerts, proposals });
 }
 
 async function getKpscFinanceEntries(DB, url) {
@@ -14004,7 +14179,7 @@ const CHURCH_BANK_CHARGE_SUBCATS = [
 ];
 
 function parseFirstBankAlert(t) {
-  const dt = t.match(/Date\/Time\s+(\d{2}-[A-Za-z]{3}-\d{2,4})\s+\d{1,2}:\d{2}\s*[AP]M/i);
+  const dt = t.match(/Date\/Time\s+(\d{2}-[A-Za-z]{3}-\d{2,4})\s+(\d{1,2}):(\d{2})\s*([AP])M/i);
   const acct = t.match(/Account Number\s+([0-9Xx*]+)/i);
   const amt = t.match(/Amount\s+([0-9,]+\.\d{2})\s*(DR|CR)/i);
   const narr = t.match(/Narration\s+(.+?)(?:Cleared Balance|Uncleared Balance|Please click|$)/i);
@@ -14015,6 +14190,8 @@ function parseFirstBankAlert(t) {
   if (!dm || !MON[dm[2].toLowerCase()]) return null;
   const yr = dm[3].length === 2 ? '20' + dm[3] : dm[3];
   const isoDate = `${yr}-${MON[dm[2].toLowerCase()]}-${dm[1]}`;
+  let hr = Number(dt[2]) % 12;
+  if (dt[4].toUpperCase() === 'P') hr += 12;
   const narration = (narr ? narr[1].trim() : '').slice(0, 200);
   const CHARGE = /stamp duty|sms alert charge|\bcharges?\b|\bvat\b|maintenance|commission on turnover|\bcot\b|cheque book|card (?:fee|maintenance)|pos charge|sms charge/i;
   return {
@@ -14025,6 +14202,8 @@ function parseFirstBankAlert(t) {
     narration,
     accountNumber: acct[1],
     availableBalance: bal ? parseFloat(bal[1].replace(/,/g, '')) : null,
+    direction: amt[2].toUpperCase() === 'CR' ? 'credit' : 'debit',
+    alertAt: `${isoDate}T${String(hr).padStart(2, '0')}:${dt[3]}:00`,
   };
 }
 
@@ -14215,6 +14394,20 @@ async function ingestBankChargeEmail(DB, env, request, body) {
         .bind(`Account "${extractedAccount || 'unknown'}" is not in the configured KPSC account list`, logId).run();
       return ok({ skipped: true, reason: 'wrong_account' });
     }
+  }
+
+  // Keep every KPSC FirstBank alert (credit or debit) for the "Where the money is"
+  // cards and alert matching. Never stores the account number. Template-parsed
+  // alerts only: the AI fallback can't be trusted for direction/time.
+  if (aiProvider === 'deterministic') {
+    try {
+      await ensureKpscPositionTables(DB);
+      const bal = aiResult.availableBalance;
+      await DB.prepare(
+        `INSERT OR IGNORE INTO kpsc_bank_alerts (id,message_id,alert_at,direction,amount,narration,balance_after) VALUES (?,?,?,?,?,?,?)`
+      ).bind(newId('kba'), messageId || `log:${logId}`, aiResult.alertAt, aiResult.direction, Math.abs(Number(aiResult.amount || 0)),
+        String(aiResult.narration || '').slice(0, 200), bal == null || isNaN(Number(bal)) ? null : Number(bal)).run();
+    } catch (e) { console.error('kpsc_bank_alerts insert failed', e?.message); }
   }
 
   if (!aiResult.isBankCharge) {
