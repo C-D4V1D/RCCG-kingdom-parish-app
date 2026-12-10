@@ -9001,51 +9001,64 @@ async function loadMoneyPosition(reviewPromise) {
   if (mount) mount.innerHTML = renderMoneyPosition();
 }
 
-function _moneyCard(label, valueHtml, subHtml, editHtml = '', extraHtml = '') {
-  return `<div class="k-stat">
-      <div class="k-stat-val" style="color:var(--navy)">${valueHtml}</div>
+function _naira0(x) { return `₦${Math.round(Number(x) || 0).toLocaleString('en-NG')}`; }
+
+function _moneyCard(label, valueHtml, subHtml, opts = {}) {
+  const { cls = '', color = 'var(--navy)', editFn = '', extraSub = '' } = opts;
+  const edit = editFn ? `<button class="kf-money-edit" title="Edit" aria-label="Edit ${esc(label)}" onclick="Kpsc.${editFn}">✎</button>` : '';
+  return `<div class="k-stat kf-money-card ${cls}">
+      ${edit}
+      <div class="k-stat-val" style="color:${color}">${valueHtml}</div>
       ${subHtml ? `<div class="k-stat-sub">${subHtml}</div>` : ''}
+      ${extraSub ? `<div class="k-stat-sub">${extraSub}</div>` : ''}
       <div class="k-stat-lbl">${label}</div>
-      ${extraHtml}${editHtml}
     </div>`;
 }
 
 function renderMoneyPosition() {
   const mp = S.moneyPosition || {};
   const canEdit = canConfirmIncome();
-  const na = '<span style="color:var(--text3)">Not available</span>';
-  const editBtn = fn => canEdit ? `<button class="kbtn kbtn-sm kbtn-ghost" style="margin-top:6px" onclick="Kpsc.${fn}">Edit</button>` : '';
+  const dash = '<span style="color:var(--text3)">—</span>';
+  const ed = fn => canEdit ? fn : '';
 
   const bankBal = mp.bank && mp.bank.bankBalance != null ? Number(mp.bank.bankBalance) : null;
-  const bankSub = !mp.bank ? '' : bankBal == null ? 'No bank alert or balance yet'
+  const bankSub = !mp.bank || bankBal == null ? 'No bank alert yet'
     : `as of ${esc(fmtDate(String(mp.bank.bankBalanceAt || '').slice(0, 10)))} · ${mp.bank.source === 'manual' ? 'entered by hand' : 'from bank alert'}`;
   const cash = mp.review ? Number(mp.review.cashInHandTotal || 0) : null;
   const sumKind = kind => mp.holdings ? mp.holdings.filter(h => h.kind === kind).reduce((s, h) => s + Number(h.amount || 0), 0) : null;
+  const names = kind => {
+    const rows = (mp.holdings || []).filter(h => h.kind === kind);
+    return rows.length ? rows.map(h => esc(h.label || 'Unnamed')).join(', ') : 'None';
+  };
   const invest = sumKind('investment');
   const owed = sumKind('debt');
-  const debtRows = (mp.holdings || []).filter(h => h.kind === 'debt');
-  const debtList = debtRows.length ? `<div style="font-size:12px;color:var(--text2);margin-top:6px;text-align:left;line-height:1.6">${
-    debtRows.map(h => `${esc(h.label || 'Unnamed')}: ${fmtNaira(h.amount)}`).join('<br>')}</div>` : '';
 
   const parts = [bankBal, cash, invest, owed];
   const total = parts.every(v => v != null) ? parts.reduce((a, b) => a + b, 0) : null;
   const ledger = Number(S.financeAllTimeBalance || 0);
-  let recon = na;
-  if (total != null) {
+
+  let reconCard;
+  if (total == null) {
+    reconCard = _moneyCard('Reconciliation', dash, `Portal ${_naira0(ledger)}`);
+  } else {
     const diff = ledger - total;
-    recon = Math.abs(diff) < 1 ? '<span style="color:var(--green)">Matches</span>'
-      : `<span style="color:var(--red);font-size:14px">Portal records ${fmtNaira(Math.abs(diff))} ${diff > 0 ? 'more' : 'less'} than the money we have</span>`;
+    const both = `Portal ${_naira0(ledger)} · Ours ${_naira0(total)}`;
+    reconCard = Math.abs(diff) < 1
+      ? _moneyCard('Reconciliation', 'Matches', both, { color: 'var(--green)' })
+      : _moneyCard('Reconciliation', _naira0(Math.abs(diff)),
+          diff > 0 ? 'Portal is higher than the money we have' : 'Money we have is higher than the portal',
+          { cls: 'k-stat-balance-deficit', color: 'var(--red)', extraSub: both });
   }
 
   return `
     <div class="k-section-hdr"><h2>Where the money is</h2></div>
     <div class="k-dash-stats kf-stat-6">
-      ${_moneyCard('Bank balance', !mp.bank ? na : bankBal == null ? 'Not set' : fmtNaira(bankBal), bankSub, editBtn('openBankBalanceModal()'))}
-      ${_moneyCard('Cash not yet deposited', cash == null ? na : fmtNaira(cash), '')}
-      ${_moneyCard('Investment', invest == null ? na : fmtNaira(invest), '', mp.holdings ? editBtn("openHoldingsModal('investment')") : '')}
-      ${_moneyCard('Money owed to KPSC', owed == null ? na : fmtNaira(owed), '', mp.holdings ? editBtn("openHoldingsModal('debt')") : '', debtList)}
-      ${_moneyCard('Total money', total == null ? na : fmtNaira(total), 'bank + cash + investment + owed')}
-      ${_moneyCard('Reconciliation', recon, `Portal ledger balance ${fmtNaira(ledger)}`)}
+      ${_moneyCard('Bank balance', bankBal == null ? dash : _naira0(bankBal), bankSub, { editFn: ed('openBankBalanceModal()') })}
+      ${_moneyCard('Cash not yet deposited', cash == null ? dash : _naira0(cash), 'Recorded, not yet banked', { color: 'var(--amber)' })}
+      ${_moneyCard('Investment', invest == null ? dash : _naira0(invest), mp.holdings ? names('investment') : '', { editFn: mp.holdings ? ed("openHoldingsModal('investment')") : '' })}
+      ${_moneyCard('Money owed to KPSC', owed == null ? dash : _naira0(owed), mp.holdings ? names('debt') : '', { color: 'var(--amber)', editFn: mp.holdings ? ed("openHoldingsModal('debt')") : '' })}
+      ${_moneyCard('Total money', total == null ? dash : _naira0(total), 'Bank + cash + investment + owed', { cls: 'k-stat-balance' })}
+      ${reconCard}
     </div>`;
 }
 
