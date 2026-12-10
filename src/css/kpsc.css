@@ -1077,6 +1077,11 @@ body{font-family:'DM Sans',system-ui,sans-serif;background:var(--bg);color:var(-
   .kf-stat-6 .k-stat:nth-child(6){grid-column:1/-1;}
 }
 
+/* Where the money is cards */
+.kf-money-card{position:relative;}
+.kf-money-edit{position:absolute;top:6px;right:6px;background:none;border:none;color:var(--text3);font-size:14px;cursor:pointer;padding:4px;line-height:1;border-radius:6px;}
+.kf-money-edit:hover{color:var(--navy);background:var(--navy-light);}
+
 /* Controls row */
 .kf-controls-right{display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
 
