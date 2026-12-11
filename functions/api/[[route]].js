@@ -24,7 +24,7 @@ import { deliverMonthEndEvent, monthEndConfigured, actionButtonPeople, postSunda
 import { dublinToday, cutoffSignalMarkerKey, decideCutoffSignal, missingSundays } from '../_lib/cutoff-date-signal.js';
 import { planReceipt, checkRead } from '../_lib/receipt-record.js';
 import { planSatAlign, applyPlanToList, undoFromList } from '../_lib/sat-align.js';
-import { matchKpscAlerts } from '../_lib/kpsc-match.js';
+import { matchKpscAlerts, isBankChargeNarration } from '../_lib/kpsc-match.js';
 import {
   backupDatabases, buildFullBackup, restoreTableChunk,
   timeTravelBookmark, timeTravelConfigured, timeTravelRestore, timeTravelDatabaseIds, PRODUCTION_HOST,
@@ -3328,6 +3328,16 @@ async function routeApiRequest(context, { DB, url, method, path, parts, route, p
       const auth = await requireKpscRole(DB, request, KPSC_FINANCE_ROLES);
       if (auth instanceof Response) return auth;
       return await getKpscAlertMatches(DB);
+    }
+    if (route === 'kpsc-bank-attention' && method === 'GET') {
+      const auth = await requireKpscRole(DB, request, KPSC_FINANCE_ROLES);
+      if (auth instanceof Response) return auth;
+      return await getKpscAlertsNeedingAttention(DB);
+    }
+    if (route === 'kpsc-bank-attention-done' && method === 'POST') {
+      const auth = await requireKpscRole(DB, request, KPSC_INCOME_REVIEW_ROLES);
+      if (auth instanceof Response) return auth;
+      return await dismissKpscAlert(DB, body, auth);
     }
 
     // ── /api/kpsc-cash-reassign  (POST — reassign a lot to a different holder) ──
@@ -7246,6 +7256,13 @@ async function getSettings(DB) {
   // and the seeded default KPSC PIN, which no browser code needs.
   out.kpsc_termii_api_key_set = !!String(out.kpsc_termii_api_key || '').trim();
   delete out.kpsc_termii_api_key;
+  // Claude wake-up key: never sent to the browser, only whether it is set and its last 4 characters.
+  {
+    const wake = String(out.kpsc_claude_routine_token || '').trim();
+    out.kpsc_claude_routine_token_set = !!wake;
+    out.kpsc_claude_routine_token_last4 = wake ? wake.slice(-4) : '';
+    delete out.kpsc_claude_routine_token;
+  }
   delete out.kpsc_default_pin;
 
   return ok(out);
@@ -7253,12 +7270,12 @@ async function getSettings(DB) {
 
 // Keys only an admin may change: Finance IT admin, or a KPSC admin role.
 const SENSITIVE_SETTING_KEYS = new Set([
-  'kpsc_termii_api_key', 'ai_openai_key', 'ai_deepseek_key', 'kpsc_default_pin',
+  'kpsc_termii_api_key', 'kpsc_claude_routine_token', 'ai_openai_key', 'ai_deepseek_key', 'kpsc_default_pin',
   'rolePermissions', 'kpsc_role_permissions', 'kpsc_write_permissions', 'kpsc_delete_permissions',
   'googleDriveClientId',   // which Google app "Restore from Google Drive" signs in to
 ]);
 // Read-only flags computed by getSettings — never stored.
-const DERIVED_SETTING_KEYS = new Set(['kpsc_termii_api_key_set', 'ai_openai_key_set', 'ai_deepseek_key_set']);
+const DERIVED_SETTING_KEYS = new Set(['kpsc_termii_api_key_set', 'ai_openai_key_set', 'ai_deepseek_key_set', 'kpsc_claude_routine_token_set', 'kpsc_claude_routine_token_last4']);
 
 function canonicalSettingValue(v) {
   const stored = (v !== null && typeof v === 'object') ? JSON.stringify(v) : String(v ?? '');
@@ -7293,6 +7310,9 @@ async function saveSettingsAuthorized(DB, data, authz) {
   // A blank Termii key sent together with other SMS settings is the masked
   // "leave unchanged" field (older cached pages send it blank too) — keep the
   // stored key. Clearing is explicit: "Remove key" sends that key on its own.
+  if ('kpsc_claude_routine_token' in toSave && !String(toSave.kpsc_claude_routine_token ?? '').trim() && Object.keys(toSave).length > 1) {
+    delete toSave.kpsc_claude_routine_token;
+  }
   if ('kpsc_termii_api_key' in toSave && !String(toSave.kpsc_termii_api_key ?? '').trim() && Object.keys(toSave).length > 1) {
     delete toSave.kpsc_termii_api_key;
   }
@@ -8894,9 +8914,175 @@ async function getKpscAlertMatches(DB) {
   ).bind(new Date(Date.now() - 60 * 86400e3).toISOString().slice(0, 10)).all();
   const alerts = (results || []).map(r => ({ id: r.id, alertAt: r.alert_at, direction: r.direction, amount: Number(r.amount || 0), narration: r.narration || '' }));
   const review = await (await getKpscIncomeReview(DB)).json();
-  const proposals = matchKpscAlerts(alerts, review.pendingConfirmation || [],
-    (review.holders || []).map(h => ({ name: h.name, inHand: h.inHand })));
+  const proposals = matchKpscAlerts(alerts, review.pendingConfirmation || [], kpscCashForMatching(review));
   return ok({ alerts, proposals });
+}
+
+function kpscCashForMatching(review) {
+  const holders = review.holders || [];
+  return {
+    holders: holders.map(h => ({ name: h.name, inHand: h.inHand })),
+    lots: holders.flatMap(h => (h.lots || []).map(l => ({ id: l.id, date: l.date, amount: l.amount, holder: h.name }))),
+    expenses: holders.flatMap(h => (h.expenses || []).map(x => ({ id: x.id, date: x.date, amount: x.amount, holder: h.name }))),
+  };
+}
+
+// ── Bank-alert automation ────────────────────────────────────────────
+// Runs every time a FirstBank alert arrives (ingest route) and on the hourly
+// sweep. No AI: plain rules from the Acting Chairman (Dec 2026).
+//  - A credit whose amount and (often cut-short) payer name fit exactly one
+//    pending transfer entry confirms it.
+//  - A credit equal to held Sunday cash (one holder's cash, everyone's cash, or
+//    one Sunday's cash) marks that cash deposited — amount only, any depositor.
+//  - Bank charges are recorded by the ingest route itself.
+//  - Anything else (unknown credit, a debit that isn't a charge, a deposit that
+//    doesn't tally) is left untouched and listed for the Acting Chairman.
+const KPSC_AUTO_SIGNOFF = 'Auto (bank alert)';
+// Alerts up to this day were reconciled by hand; automation starts after it.
+const KPSC_AUTO_START = '2026-12-07';
+const KPSC_AUTO_RETRY_DAYS = 14;
+
+let _kpscAutoColumnsEnsured = false;
+async function ensureKpscAutoColumns(DB) {
+  if (_kpscAutoColumnsEnsured) return;
+  await ensureKpscPositionTables(DB);
+  for (const sql of [
+    `ALTER TABLE kpsc_bank_alerts ADD COLUMN auto_status TEXT DEFAULT ''`,
+    `ALTER TABLE kpsc_bank_alerts ADD COLUMN auto_note TEXT DEFAULT ''`,
+    `ALTER TABLE kpsc_bank_alerts ADD COLUMN auto_at TEXT DEFAULT ''`,
+  ]) { try { await DB.prepare(sql).run(); } catch { /* exists */ } }
+  await DB.prepare(`UPDATE kpsc_bank_alerts SET auto_status='manual', auto_at=datetime('now')
+    WHERE COALESCE(auto_status,'')='' AND alert_at < ?`).bind(KPSC_AUTO_START).run();
+  _kpscAutoColumnsEnsured = true;
+}
+
+const nairaText = n => `₦${Number(n || 0).toLocaleString('en-NG', { maximumFractionDigits: 2 })}`;
+
+async function setKpscAlertAuto(DB, id, status, note) {
+  await DB.prepare(`UPDATE kpsc_bank_alerts SET auto_status=?, auto_note=?, auto_at=datetime('now') WHERE id=?`)
+    .bind(status, String(note || '').slice(0, 300), id).run();
+}
+
+const KPSC_CLAUDE_ROUTINE_URL = 'https://api.anthropic.com/v1/claude_code/routines/trig_011Ha1dCWqfWwueVYLVC1fQc/fire';
+
+// Wakes the Acting Chairman's Claude for one alert the rules could not settle.
+// Uses the key saved in KPSC Settings (or the CLAUDE_ROUTINE_TOKEN secret); without one it is skipped.
+async function fireKpscClaudeRoutine(DB, env, text) {
+  let token = '';
+  try { token = await getSettingValue(DB, 'kpsc_claude_routine_token'); } catch { /* fall back */ }
+  if (!token) token = String(env?.CLAUDE_ROUTINE_TOKEN || '').trim();
+  if (!token) return false;
+  try {
+    const res = await fetch(KPSC_CLAUDE_ROUTINE_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'anthropic-beta': 'experimental-cc-routine-2026-04-01',
+        'anthropic-version': '2023-06-01',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ text: String(text).slice(0, 500) }),
+    });
+    if (!res.ok) console.warn('[kpsc-auto] routine fire failed', res.status);
+    return res.ok;
+  } catch (e) { console.warn('[kpsc-auto] routine fire error', e?.message || e); return false; }
+}
+
+async function notifyKpscAttention(DB, env, title, body, wakeText) {
+  try {
+    await createNotification(DB, { title, body, type: 'warn', roles: ['it_admin'] });
+  } catch (e) { console.warn('[kpsc-auto] notification failed', e?.message || e); }
+  await fireKpscClaudeRoutine(DB, env, wakeText);
+}
+
+async function runKpscBankAutomation(DB, env) {
+  await ensureKpscAutoColumns(DB);
+  await ensureKpscConfirmColumns(DB);
+  const retryFrom = new Date(Date.now() - KPSC_AUTO_RETRY_DAYS * 86400e3).toISOString().slice(0, 10);
+  const { results } = await DB.prepare(
+    `SELECT id, alert_at, direction, amount, narration, balance_after, COALESCE(auto_status,'') AS auto_status FROM kpsc_bank_alerts
+     WHERE alert_at >= ? AND (COALESCE(auto_status,'')='' OR (auto_status='asked' AND alert_at >= ?))
+     ORDER BY alert_at ASC`
+  ).bind(KPSC_AUTO_START, retryFrom).all();
+  const rows = results || [];
+  const summary = { checked: rows.length, confirmed: 0, deposited: 0, charges: 0, asked: 0 };
+  if (!rows.length) return summary;
+
+  // Debits: charges are filed by the ingest route; anything else needs the Acting Chairman.
+  for (const r of rows.filter(x => x.direction === 'debit')) {
+    if (isBankChargeNarration(r.narration)) { await setKpscAlertAuto(DB, r.id, 'charge', 'Bank charge'); summary.charges++; continue; }
+    const day = String(r.alert_at).slice(0, 10);
+    const recorded = await DB.prepare(
+      `SELECT id FROM kpsc_finance_entries WHERE entry_type='expense' AND COALESCE(deleted_at,'')='' AND ABS(amount-?)<0.005
+       AND date BETWEEN date(?, '-5 days') AND date(?, '+5 days') LIMIT 1`
+    ).bind(Number(r.amount), day, day).first();
+    if (recorded) { await setKpscAlertAuto(DB, r.id, 'recorded', 'An expense of this amount is recorded'); continue; }
+    if (r.auto_status !== 'asked') {
+      await setKpscAlertAuto(DB, r.id, 'asked', 'Money went out: what was it for?');
+      await notifyKpscAttention(DB, env, 'KPSC: money left the bank', `${nairaText(r.amount)} went out on ${day} (${String(r.narration).slice(0, 80)}). What was it for? Record it in KPSC Finance.`,
+        `KPSC FirstBank alert needs you: debit ${nairaText(r.amount)} on ${String(r.alert_at)}, "${String(r.narration).slice(0, 120)}", balance ${nairaText(r.balance_after)}. Not a bank charge and no matching expense is recorded.`);
+      summary.asked++;
+    }
+  }
+
+  const credits = rows.filter(x => x.direction === 'credit')
+    .map(r => ({ id: r.id, alertAt: r.alert_at, direction: 'credit', amount: Number(r.amount || 0), narration: r.narration || '', balance: r.balance_after, status: r.auto_status }));
+  if (!credits.length) return summary;
+  const review = await (await getKpscIncomeReview(DB)).json();
+  const proposals = matchKpscAlerts(credits, review.pendingConfirmation || [], kpscCashForMatching(review));
+  for (const p of proposals) {
+    const a = credits.find(c => c.id === p.alertId);
+    const day = String(a.alertAt).slice(0, 10);
+    if (p.outcome === 'match' && p.entryIds.length) {
+      const ph = p.entryIds.map(() => '?').join(',');
+      await DB.prepare(`UPDATE kpsc_finance_entries SET confirmed_by=?, confirmed_at=datetime('now')
+        WHERE id IN (${ph}) AND COALESCE(confirmed_by,'')='' AND COALESCE(deleted_at,'')=''`).bind(KPSC_AUTO_SIGNOFF, ...p.entryIds).run();
+      await setKpscAlertAuto(DB, a.id, 'confirmed', p.reason);
+      summary.confirmed += p.entryIds.length;
+    } else if (p.outcome === 'suggest_deposit') {
+      const lotIds = p.lotIds || [], expenseIds = p.expenseIds || [];
+      if (lotIds.length) {
+        await DB.prepare(`UPDATE kpsc_finance_entries SET deposited_by=?, deposited_at=datetime('now')
+          WHERE id IN (${lotIds.map(() => '?').join(',')}) AND COALESCE(deposited_by,'')='' AND COALESCE(deleted_at,'')=''`)
+          .bind(KPSC_AUTO_SIGNOFF, ...lotIds).run();
+        if (expenseIds.length) await DB.prepare(`UPDATE kpsc_finance_entries SET deposited_by=?, deposited_at=datetime('now')
+          WHERE id IN (${expenseIds.map(() => '?').join(',')}) AND COALESCE(deposited_by,'')='' AND COALESCE(deleted_at,'')=''`)
+          .bind(KPSC_AUTO_SIGNOFF, ...expenseIds).run();
+      } else if (p.holder) {
+        await depositKpscCashForHolder(DB, { holder: p.holder }, { name: KPSC_AUTO_SIGNOFF });
+      }
+      await setKpscAlertAuto(DB, a.id, 'deposited', p.reason);
+      summary.deposited++;
+    } else if (a.status !== 'asked') {
+      await setKpscAlertAuto(DB, a.id, 'asked', p.reason);
+      await notifyKpscAttention(DB, env, 'KPSC: money came in that I could not match',
+        `${nairaText(a.amount)} came in on ${day} from "${String(a.narration).slice(0, 80)}". ${p.reason}. Record or confirm it in KPSC Finance.`,
+        `KPSC FirstBank alert needs you: credit ${nairaText(a.amount)} on ${a.alertAt}, "${String(a.narration).slice(0, 120)}", balance ${nairaText(a.balance)}. ${p.reason}.`);
+      summary.asked++;
+    }
+  }
+  return summary;
+}
+
+// Alerts the automation could not settle, for the KPSC Finance page.
+async function getKpscAlertsNeedingAttention(DB) {
+  await ensureKpscAutoColumns(DB);
+  const { results } = await DB.prepare(
+    `SELECT id, alert_at, direction, amount, narration, auto_note FROM kpsc_bank_alerts
+     WHERE auto_status='asked' ORDER BY alert_at DESC LIMIT 50`
+  ).all();
+  return ok((results || []).map(r => ({ id: r.id, alertAt: r.alert_at, direction: r.direction,
+    amount: Number(r.amount || 0), narration: r.narration || '', note: r.auto_note || '' })));
+}
+
+async function dismissKpscAlert(DB, data, auth) {
+  await ensureKpscAutoColumns(DB);
+  const id = String(data?.id || '').trim();
+  if (!id) return err('id is required', 400);
+  const res = await DB.prepare(`UPDATE kpsc_bank_alerts SET auto_status='handled', auto_note=?, auto_at=datetime('now') WHERE id=? AND auto_status='asked'`)
+    .bind(`Handled by ${auth.name}`, id).run();
+  if (!(res?.meta?.changes ?? res?.changes)) return err('Alert not found or already handled', 404);
+  return ok({ id, handled: true });
 }
 
 async function getKpscFinanceEntries(DB, url) {
@@ -11166,6 +11352,9 @@ async function runBankReconciliationSweep(DB, env, request) {
   const viaWatchdog = !!watchdogToken && !!sentToken && constantTimeEqual(sentToken, watchdogToken);
   const authErr = viaWatchdog ? null : requireCronSecret(env, request);
   if (authErr) return authErr;
+
+  // KPSC bank alerts: retry matching for anything still open (e.g. income recorded after its alert).
+  try { await runKpscBankAutomation(DB, env); } catch (e) { console.error('[kpsc-auto] sweep failed', e?.message || e); }
 
   const cursor = await getBankReconCursor(DB);
   const histRes = await callClerkWatchdog(env, '/balance-history?after=' + encodeURIComponent(cursor.afterId));
@@ -14412,7 +14601,9 @@ async function ingestBankChargeEmail(DB, env, request, body) {
 
   if (!aiResult.isBankCharge) {
     await DB.prepare(`UPDATE email_ingest_log SET outcome='skipped_not_charge' WHERE id=?`).bind(logId).run();
-    return ok({ skipped: true, reason: 'not_a_charge' });
+    let automation = null;
+    try { automation = await runKpscBankAutomation(DB, env); } catch (e) { console.error('[kpsc-auto] failed', e?.message || e); }
+    return ok({ skipped: true, reason: 'not_a_charge', automation });
   }
 
   const date = String(aiResult.date || '').slice(0, 10);
@@ -14457,6 +14648,7 @@ async function ingestBankChargeEmail(DB, env, request, body) {
   ).run();
 
   await DB.prepare(`UPDATE email_ingest_log SET outcome='inserted', finance_entry_id=? WHERE id=?`).bind(entryId, logId).run();
+  try { await runKpscBankAutomation(DB, env); } catch (e) { console.error('[kpsc-auto] failed', e?.message || e); }
   return ok({ ok: true, entryId, amount, date, narration });
 }
 

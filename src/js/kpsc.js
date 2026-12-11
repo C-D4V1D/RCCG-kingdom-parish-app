@@ -8994,9 +8994,10 @@ async function _safeGet(path) {
 }
 
 async function loadMoneyPosition(reviewPromise) {
-  const [bank, holdings] = await Promise.all([_safeGet('kpsc-bank-position'), _safeGet('kpsc-holdings')]);
+  const [bank, holdings, attention] = await Promise.all([_safeGet('kpsc-bank-position'), _safeGet('kpsc-holdings'), _safeGet('kpsc-bank-attention')]);
   try { await reviewPromise; } catch { /* handled by the review card */ }
-  S.moneyPosition = { bank, holdings: Array.isArray(holdings) ? holdings : null, review: S.incomeReview?.loaded ? S.incomeReview : null };
+  S.moneyPosition = { bank, holdings: Array.isArray(holdings) ? holdings : null, review: S.incomeReview?.loaded ? S.incomeReview : null,
+    attention: Array.isArray(attention) ? attention : [] };
   const mount = document.getElementById('kf-money-position-mount');
   if (mount) mount.innerHTML = renderMoneyPosition();
 }
@@ -9059,7 +9060,40 @@ function renderMoneyPosition() {
       ${_moneyCard('Money owed to KPSC', owed == null ? dash : _naira0(owed), mp.holdings ? names('debt') : '', { color: 'var(--amber)', editFn: mp.holdings ? ed("openHoldingsModal('debt')") : '' })}
       ${_moneyCard('Total money', total == null ? dash : _naira0(total), 'Bank + cash + investment + owed', { cls: 'k-stat-balance' })}
       ${reconCard}
+    </div>
+    ${renderBankAttention(mp.attention || [], canEdit)}`;
+}
+
+// Bank alerts the automation could not settle on its own (unknown credits,
+// debits that aren't bank charges, deposits that don't tally).
+function renderBankAttention(items, canEdit) {
+  if (!items.length) return '';
+  const rows = items.map(a => `
+      <div class="k-row" style="display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--border)">
+        <div style="flex:1;min-width:0">
+          <div><strong style="color:${a.direction === 'credit' ? 'var(--green)' : 'var(--red)'}">${a.direction === 'credit' ? '+' : '−'}${_naira0(a.amount)}</strong>
+            <span style="color:var(--text3)"> · ${esc(fmtDate(String(a.alertAt || '').slice(0, 10)))}</span></div>
+          <div style="font-size:12px;color:var(--text2);overflow-wrap:anywhere">${esc(a.narration)}</div>
+          ${a.note ? `<div style="font-size:12px;color:var(--amber)">${esc(a.note)}</div>` : ''}
+        </div>
+        ${canEdit ? `<button class="kbtn kbtn-sm kbtn-ghost" onclick="Kpsc.markBankAlertHandled('${esc(a.id)}')">Handled</button>` : ''}
+      </div>`).join('');
+  return `
+    <div class="k-section-hdr"><h2>Bank alerts needing you (${items.length})</h2></div>
+    <div class="k-card" style="padding:4px 14px 8px">
+      <div style="font-size:12px;color:var(--text3);padding:6px 0">Clear alerts are matched automatically. These need a decision: record or confirm the entry, then tap Handled.</div>
+      ${rows}
     </div>`;
+}
+
+async function markBankAlertHandled(id) {
+  try {
+    const r = await apiPost('kpsc-bank-attention-done', { id });
+    if (r?.error) { showToast(r.error, 'error'); return; }
+    S.moneyPosition.attention = (S.moneyPosition.attention || []).filter(a => a.id !== id);
+    const mount = document.getElementById('kf-money-position-mount');
+    if (mount) mount.innerHTML = renderMoneyPosition();
+  } catch { showToast('Could not update. Check your connection and try again.', 'error'); }
 }
 
 function _closeMoneyModal() { document.getElementById('kf-money-modal')?.remove(); }
@@ -13308,6 +13342,49 @@ async function executeDeleteKpscAccount(id, btn) {
   await renderSettings(document.getElementById('kpsc-main'));
 }
 
+// Claude wake-up key: lets the app wake Claude for a bank alert it could not settle.
+// The key is stored on the server and never sent back; only its last 4 characters show.
+function renderClaudeWakeKeyCard(res) {
+  const isSet = !!res?.kpsc_claude_routine_token_set;
+  const last4 = res?.kpsc_claude_routine_token_last4 || '';
+  return `
+    <div class="k-card" id="ks-claude-wake-card" style="margin-bottom:16px">
+      <div class="k-card-title">Claude wake-up key</div>
+      <p class="k-hint">When a FirstBank alert can't be matched automatically, the app uses this key to wake Claude for that one alert.</p>
+      ${isSet ? `
+        <p style="margin:8px 0"><strong style="color:var(--green)">Key saved</strong> <span style="color:var(--text3)">ending ${esc(last4)}</span></p>
+        <div id="ks-claude-wake-replace" style="display:none">
+          <input type="password" id="ks-claude-wake-key" class="k-input" placeholder="Paste the new key" autocomplete="off" value="" />
+          <button class="kbtn kbtn-primary kbtn-sm" style="margin-top:8px" onclick="Kpsc.saveClaudeWakeKey()">Save key</button>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:8px">
+          <button class="kbtn kbtn-sm" onclick="document.getElementById('ks-claude-wake-replace').style.display='block'">Replace</button>
+          <button class="kbtn kbtn-sm kbtn-ghost" onclick="Kpsc.removeClaudeWakeKey()">Remove</button>
+        </div>` : `
+        <input type="password" id="ks-claude-wake-key" class="k-input" placeholder="Paste the key here" autocomplete="off" value="" />
+        <button class="kbtn kbtn-primary kbtn-sm" style="margin-top:8px" onclick="Kpsc.saveClaudeWakeKey()">Save key</button>`}
+    </div>`;
+}
+
+async function saveClaudeWakeKey() {
+  const input = document.getElementById('ks-claude-wake-key');
+  const key = input?.value.trim() || '';
+  if (!key) { showToast('Paste the key first.', 'warn'); return; }
+  const r = await apiPost('settings', { kpsc_claude_routine_token: key }).catch(() => ({ error: 'Could not save. Check your connection and try again.' }));
+  if (input) input.value = '';
+  if (r?.error) { showToast(r.error, 'error'); return; }
+  showToast('Key saved', 'success');
+  await renderSettings(document.getElementById('kpsc-main'));
+}
+
+async function removeClaudeWakeKey() {
+  if (!confirm('Remove the Claude wake-up key? Unclear bank alerts will then only show in the app.')) return;
+  const r = await apiPost('settings', { kpsc_claude_routine_token: '' }).catch(() => ({ error: 'Could not remove. Check your connection and try again.' }));
+  if (r?.error) { showToast(r.error, 'error'); return; }
+  showToast('Key removed', 'success');
+  await renderSettings(document.getElementById('kpsc-main'));
+}
+
 async function renderSettings(main) {
   const [res, apiStatus, accountsRes] = await Promise.all([
     apiGet('settings'),
@@ -13435,6 +13512,7 @@ async function renderSettings(main) {
       ${renderRolePermissionsCard()}
 
       ${isKpscSettingsAdmin() ? renderRemitWebhookCard() : ''}
+      ${isKpscSettingsAdmin() ? renderClaudeWakeKeyCard(res) : ''}
 
       <div class="k-card" style="margin-bottom:16px">
         <h2 class="k-card-title">AI Models</h2>
@@ -18844,6 +18922,9 @@ window.Kpsc = {
   saveHolding,
   removeHolding,
   closeMoneyModal: _closeMoneyModal,
+  markBankAlertHandled,
+  saveClaudeWakeKey,
+  removeClaudeWakeKey,
   updateFinanceCategoryOptions,
   onFinanceCategoryChange,
   scanReceiptPhoto,
