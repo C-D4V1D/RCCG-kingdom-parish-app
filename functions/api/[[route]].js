@@ -3117,6 +3117,7 @@ async function routeApiRequest(context, { DB, url, method, path, parts, route, p
       if (method === 'POST' && param === 'remittance-receipt') return await remittanceReceipt(DB, env, request, body);
       if (method === 'POST' && param === 'rrr-total') return await rrrTotal(DB, env, request, body);
       if (method === 'POST' && param === 'ingest-bank-charge-email') return await ingestBankChargeEmail(DB, env, request, body);
+      if (method === 'POST' && param === 'kpsc-wake-test') return await kpscWakeTest(DB, env, request);
       if (method === 'POST' && param === 'ingest-church-bank-charge-email') return await ingestChurchBankChargeEmail(DB, env, request, body);
     }
 
@@ -9000,8 +9001,21 @@ async function fireKpscClaudeRoutine(DB, env, text) {
       body: JSON.stringify({ text: String(text).slice(0, 500) }),
     });
     if (!res.ok) console.warn('[kpsc-auto] routine fire failed', res.status);
-    return res.ok;
-  } catch (e) { console.warn('[kpsc-auto] routine fire error', e?.message || e); return false; }
+    let keys = [];
+    try { const j = await res.json(); keys = j && typeof j === 'object' ? Object.keys(j) : []; } catch { /* not JSON */ }
+    return { status: res.status, ok: res.ok, responseKeys: keys };
+  } catch (e) { console.warn('[kpsc-auto] routine fire error', e?.message || e); return { status: 0, ok: false, error: 'network' }; }
+}
+
+// Connection test for the wake-up box: fires once with fixed test text using the
+// stored link and key. Returns only the HTTP status and the reply's field names.
+async function kpscWakeTest(DB, env, request) {
+  const authErr = requireEmailIngestSecret(env, request);
+  if (authErr) return authErr;
+  const r = await fireKpscClaudeRoutine(DB, env,
+    'TEST from the parish app: credit ₦1, 11 Dec 2026, narration TEST. This is a connection test, not a real alert.');
+  if (r === false) return ok({ configured: false });
+  return ok({ configured: true, ...r });
 }
 
 async function notifyKpscAttention(DB, env, title, body, wakeText) {
