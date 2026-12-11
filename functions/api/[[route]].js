@@ -7261,7 +7261,9 @@ async function getSettings(DB) {
     const wake = String(out.kpsc_claude_routine_token || '').trim();
     out.kpsc_claude_routine_token_set = !!wake;
     out.kpsc_claude_routine_token_last4 = wake ? wake.slice(-4) : '';
+    out.kpsc_claude_routine_url_set = !!String(out.kpsc_claude_routine_url || '').trim();
     delete out.kpsc_claude_routine_token;
+    delete out.kpsc_claude_routine_url;
   }
   delete out.kpsc_default_pin;
 
@@ -7270,12 +7272,12 @@ async function getSettings(DB) {
 
 // Keys only an admin may change: Finance IT admin, or a KPSC admin role.
 const SENSITIVE_SETTING_KEYS = new Set([
-  'kpsc_termii_api_key', 'kpsc_claude_routine_token', 'ai_openai_key', 'ai_deepseek_key', 'kpsc_default_pin',
+  'kpsc_termii_api_key', 'kpsc_claude_routine_token', 'kpsc_claude_routine_url', 'ai_openai_key', 'ai_deepseek_key', 'kpsc_default_pin',
   'rolePermissions', 'kpsc_role_permissions', 'kpsc_write_permissions', 'kpsc_delete_permissions',
   'googleDriveClientId',   // which Google app "Restore from Google Drive" signs in to
 ]);
 // Read-only flags computed by getSettings — never stored.
-const DERIVED_SETTING_KEYS = new Set(['kpsc_termii_api_key_set', 'ai_openai_key_set', 'ai_deepseek_key_set', 'kpsc_claude_routine_token_set', 'kpsc_claude_routine_token_last4']);
+const DERIVED_SETTING_KEYS = new Set(['kpsc_termii_api_key_set', 'ai_openai_key_set', 'ai_deepseek_key_set', 'kpsc_claude_routine_token_set', 'kpsc_claude_routine_token_last4', 'kpsc_claude_routine_url_set']);
 
 function canonicalSettingValue(v) {
   const stored = (v !== null && typeof v === 'object') ? JSON.stringify(v) : String(v ?? '');
@@ -7310,8 +7312,19 @@ async function saveSettingsAuthorized(DB, data, authz) {
   // A blank Termii key sent together with other SMS settings is the masked
   // "leave unchanged" field (older cached pages send it blank too) — keep the
   // stored key. Clearing is explicit: "Remove key" sends that key on its own.
-  if ('kpsc_claude_routine_token' in toSave && !String(toSave.kpsc_claude_routine_token ?? '').trim() && Object.keys(toSave).length > 1) {
-    delete toSave.kpsc_claude_routine_token;
+  // Claude wake-up box: a blank field sent with other settings means "keep";
+  // Remove sends both fields blank on their own. A link must be a routine fire URL.
+  {
+    const others = Object.keys(toSave).some(k => !k.startsWith('kpsc_claude_routine_'));
+    for (const k of ['kpsc_claude_routine_token', 'kpsc_claude_routine_url']) {
+      if (k in toSave && !String(toSave[k] ?? '').trim() && others) delete toSave[k];
+    }
+    if ('kpsc_claude_routine_url' in toSave) {
+      const u = String(toSave.kpsc_claude_routine_url ?? '').trim();
+      if (u && !KPSC_ROUTINE_URL_RE.test(u)) return err('The task link must start with https://api.anthropic.com/v1/claude_code/routines/ and end in /fire.', 400);
+      toSave.kpsc_claude_routine_url = u;
+    }
+    if ('kpsc_claude_routine_token' in toSave) toSave.kpsc_claude_routine_token = String(toSave.kpsc_claude_routine_token ?? '').trim();
   }
   if ('kpsc_termii_api_key' in toSave && !String(toSave.kpsc_termii_api_key ?? '').trim() && Object.keys(toSave).length > 1) {
     delete toSave.kpsc_termii_api_key;
@@ -8963,17 +8976,20 @@ async function setKpscAlertAuto(DB, id, status, note) {
     .bind(status, String(note || '').slice(0, 300), id).run();
 }
 
-const KPSC_CLAUDE_ROUTINE_URL = 'https://api.anthropic.com/v1/claude_code/routines/trig_011Ha1dCWqfWwueVYLVC1fQc/fire';
+const KPSC_ROUTINE_URL_RE = /^https:\/\/api\.anthropic\.com\/v1\/claude_code\/routines\/[A-Za-z0-9_-]+\/fire$/;
 
 // Wakes the Acting Chairman's Claude for one alert the rules could not settle.
-// Uses the key saved in KPSC Settings (or the CLAUDE_ROUTINE_TOKEN secret); without one it is skipped.
+// Uses the task link and key saved in KPSC Settings (key falls back to the CLAUDE_ROUTINE_TOKEN secret); without them it is skipped.
 async function fireKpscClaudeRoutine(DB, env, text) {
-  let token = '';
-  try { token = await getSettingValue(DB, 'kpsc_claude_routine_token'); } catch { /* fall back */ }
-  if (!token) token = String(env?.CLAUDE_ROUTINE_TOKEN || '').trim();
-  if (!token) return false;
+  let token = '', url = '';
   try {
-    const res = await fetch(KPSC_CLAUDE_ROUTINE_URL, {
+    token = await getSettingValue(DB, 'kpsc_claude_routine_token');
+    url = await getSettingValue(DB, 'kpsc_claude_routine_url');
+  } catch { /* fall back */ }
+  if (!token) token = String(env?.CLAUDE_ROUTINE_TOKEN || '').trim();
+  if (!token || !KPSC_ROUTINE_URL_RE.test(url)) return false;
+  try {
+    const res = await fetch(url, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
