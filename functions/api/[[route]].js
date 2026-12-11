@@ -3341,6 +3341,17 @@ async function routeApiRequest(context, { DB, url, method, path, parts, route, p
       return await dismissKpscAlert(DB, body, auth);
     }
 
+
+    // ── /api/kpsc-signoff-correction  (POST — reverse an incorrect sign-off; see
+    //    applyKpscSignoffCorrection. Explicit invocation only; never runs on sign-in) ──
+    if (route === 'kpsc-signoff-correction' && method === 'POST') {
+      const auth = await requireKpscRole(DB, request, KPSC_INCOME_REVIEW_ROLES);
+      if (auth instanceof Response) return auth;
+      const result = await applyKpscSignoffCorrection(DB, body, auth.name);
+      if (result.error) return err(result.error, 400);
+      return ok(result);
+    }
+
     // ── /api/kpsc-cash-reassign  (POST — reassign a lot to a different holder) ──
     if (route === 'kpsc-cash-reassign' && method === 'POST') {
       const auth = await requireKpscRole(DB, request, KPSC_FINANCE_ROLES);
@@ -8665,6 +8676,63 @@ async function settleKpscIncomeReviewHistory(DB) {
     WHERE COALESCE(deposited_by,'')='' AND COALESCE(handover_id,'')<>''
   `).bind(KPSC_SYSTEM_SIGNOFF).run();
   await DB.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('kpsc_income_review_history_v2', '1')`).run();
+}
+
+// ── Sign-off correction (explicit, privileged, fail-closed) ──
+// Occasionally a recorded sign-off (a bank confirmation or a cash deposit)
+// turns out to be wrong and must be reversed without altering the entry
+// itself. There is deliberately no per-entry undo in the UI and no automatic
+// pass on sign-in: a correction runs ONLY when an Acting Chairman / Treasurer
+// posts an exact specification here. The spec travels in the request body and
+// is never stored; the audit_log row is the only lasting record.
+// Narrow by construction: it can only (a) clear the deposit stamp on cash
+// income rows that still carry the named stamp, and (b) flag one cash expense
+// as paid from the cash pool. It cannot edit amounts, dates, narrations,
+// methods, or any bank entry, and it writes nothing when any expected row has
+// drifted.
+async function applyKpscSignoffCorrection(DB, spec, byUser) {
+  const lotIds    = Array.isArray(spec?.lotIds) ? [...new Set(spec.lotIds.map(s => String(s)))].slice(0, 200) : [];
+  const stampBy   = String(spec?.stampBy || '');
+  const stampAt   = String(spec?.stampAt || '');
+  const expenseId = String(spec?.expenseId || '');
+  if (!lotIds.length || !stampBy || !stampAt || !expenseId) {
+    return { applied: 0, error: 'Spec must name lotIds, stampBy, stampAt and expenseId.' };
+  }
+  const ph = lotIds.map(() => '?').join(',');
+  const lots = await DB.prepare(
+    `SELECT COUNT(*) AS n FROM kpsc_finance_entries WHERE id IN (${ph}) AND entry_type='income' AND payment_method='cash'
+       AND deposited_by=? AND deposited_at=? AND COALESCE(deleted_at,'')=''`
+  ).bind(...lotIds, stampBy, stampAt).first('n');
+  const expense = await DB.prepare(
+    `SELECT COUNT(*) AS n FROM kpsc_finance_entries WHERE id=? AND entry_type='expense' AND payment_method='cash'
+       AND cash_box_expense=0 AND COALESCE(deposited_by,'')='' AND COALESCE(deleted_at,'')=''`
+  ).bind(expenseId).first('n');
+  let alertNote = '';
+  if (spec?.linkedAlert && typeof spec.linkedAlert === 'object') {
+    const a = spec.linkedAlert;
+    const alert = await DB.prepare(
+      `SELECT COALESCE(auto_status,'') AS st FROM kpsc_bank_alerts
+         WHERE direction='credit' AND ABS(amount-?)<0.005 AND alert_at >= ? AND alert_at < ?
+         ORDER BY alert_at LIMIT 1`
+    ).bind(Number(a.amount), String(a.from), String(a.to)).first();
+    if (!alert) return { applied: 0, aborted: 'linked-alert' }; // linked evidence drifted: fail closed
+    alertNote = ` The linked bank credit was left untouched (stored status '${alert.st}'); what it was for remains unconfirmed.`;
+  }
+  if (Number(lots) !== lotIds.length || Number(expense) !== 1) {
+    return { applied: 0, aborted: 'expected-rows' }; // fail closed: drift or already applied
+  }
+  const detail = `Sign-off correction: un-confirmed the deposit of ${lotIds.length} cash entr${lotIds.length === 1 ? 'y' : 'ies'} (${lotIds.join(',')}) stamped '${stampBy}' at '${stampAt}'; flagged expense ${expenseId} as paid from that cash, so the holder's in-hand shows the net remainder.${alertNote}`;
+  const auditId = newId('aud');
+  await DB.batch([
+    DB.prepare(`UPDATE kpsc_finance_entries SET deposited_by='', deposited_at=''
+      WHERE id IN (${ph}) AND deposited_by=? AND deposited_at=?`)
+      .bind(...lotIds, stampBy, stampAt),
+    DB.prepare(`UPDATE kpsc_finance_entries SET cash_box_expense=1 WHERE id=? AND cash_box_expense=0`)
+      .bind(expenseId),
+    DB.prepare(`INSERT OR IGNORE INTO audit_log (id, type, detail, by_user) VALUES (?, ?, ?, ?)`)
+      .bind(auditId, 'kpsc_signoff_correction', detail, byUser),
+  ]);
+  return { applied: lotIds.length + 1, auditId };
 }
 
 async function getKpscIncomeReview(DB) {
