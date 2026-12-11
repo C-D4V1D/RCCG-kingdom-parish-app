@@ -13342,6 +13342,49 @@ async function executeDeleteKpscAccount(id, btn) {
   await renderSettings(document.getElementById('kpsc-main'));
 }
 
+// Claude wake-up key: lets the app wake Claude for a bank alert it could not settle.
+// The key is stored on the server and never sent back; only its last 4 characters show.
+function renderClaudeWakeKeyCard(res) {
+  const isSet = !!res?.kpsc_claude_routine_token_set;
+  const last4 = res?.kpsc_claude_routine_token_last4 || '';
+  return `
+    <div class="k-card" id="ks-claude-wake-card" style="margin-bottom:16px">
+      <div class="k-card-title">Claude wake-up key</div>
+      <p class="k-hint">When a FirstBank alert can't be matched automatically, the app uses this key to wake Claude for that one alert.</p>
+      ${isSet ? `
+        <p style="margin:8px 0"><strong style="color:var(--green)">Key saved</strong> <span style="color:var(--text3)">ending ${esc(last4)}</span></p>
+        <div id="ks-claude-wake-replace" style="display:none">
+          <input type="password" id="ks-claude-wake-key" class="k-input" placeholder="Paste the new key" autocomplete="off" value="" />
+          <button class="kbtn kbtn-primary kbtn-sm" style="margin-top:8px" onclick="Kpsc.saveClaudeWakeKey()">Save key</button>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:8px">
+          <button class="kbtn kbtn-sm" onclick="document.getElementById('ks-claude-wake-replace').style.display='block'">Replace</button>
+          <button class="kbtn kbtn-sm kbtn-ghost" onclick="Kpsc.removeClaudeWakeKey()">Remove</button>
+        </div>` : `
+        <input type="password" id="ks-claude-wake-key" class="k-input" placeholder="Paste the key here" autocomplete="off" value="" />
+        <button class="kbtn kbtn-primary kbtn-sm" style="margin-top:8px" onclick="Kpsc.saveClaudeWakeKey()">Save key</button>`}
+    </div>`;
+}
+
+async function saveClaudeWakeKey() {
+  const input = document.getElementById('ks-claude-wake-key');
+  const key = input?.value.trim() || '';
+  if (!key) { showToast('Paste the key first.', 'warn'); return; }
+  const r = await apiPost('settings', { kpsc_claude_routine_token: key }).catch(() => ({ error: 'Could not save. Check your connection and try again.' }));
+  if (input) input.value = '';
+  if (r?.error) { showToast(r.error, 'error'); return; }
+  showToast('Key saved', 'success');
+  await renderSettings(document.getElementById('kpsc-main'));
+}
+
+async function removeClaudeWakeKey() {
+  if (!confirm('Remove the Claude wake-up key? Unclear bank alerts will then only show in the app.')) return;
+  const r = await apiPost('settings', { kpsc_claude_routine_token: '' }).catch(() => ({ error: 'Could not remove. Check your connection and try again.' }));
+  if (r?.error) { showToast(r.error, 'error'); return; }
+  showToast('Key removed', 'success');
+  await renderSettings(document.getElementById('kpsc-main'));
+}
+
 async function renderSettings(main) {
   const [res, apiStatus, accountsRes] = await Promise.all([
     apiGet('settings'),
@@ -13469,6 +13512,7 @@ async function renderSettings(main) {
       ${renderRolePermissionsCard()}
 
       ${isKpscSettingsAdmin() ? renderRemitWebhookCard() : ''}
+      ${isKpscSettingsAdmin() ? renderClaudeWakeKeyCard(res) : ''}
 
       <div class="k-card" style="margin-bottom:16px">
         <h2 class="k-card-title">AI Models</h2>
@@ -18879,6 +18923,8 @@ window.Kpsc = {
   removeHolding,
   closeMoneyModal: _closeMoneyModal,
   markBankAlertHandled,
+  saveClaudeWakeKey,
+  removeClaudeWakeKey,
   updateFinanceCategoryOptions,
   onFinanceCategoryChange,
   scanReceiptPhoto,

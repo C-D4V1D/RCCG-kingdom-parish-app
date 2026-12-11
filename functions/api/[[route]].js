@@ -7256,6 +7256,13 @@ async function getSettings(DB) {
   // and the seeded default KPSC PIN, which no browser code needs.
   out.kpsc_termii_api_key_set = !!String(out.kpsc_termii_api_key || '').trim();
   delete out.kpsc_termii_api_key;
+  // Claude wake-up key: never sent to the browser, only whether it is set and its last 4 characters.
+  {
+    const wake = String(out.kpsc_claude_routine_token || '').trim();
+    out.kpsc_claude_routine_token_set = !!wake;
+    out.kpsc_claude_routine_token_last4 = wake ? wake.slice(-4) : '';
+    delete out.kpsc_claude_routine_token;
+  }
   delete out.kpsc_default_pin;
 
   return ok(out);
@@ -7263,12 +7270,12 @@ async function getSettings(DB) {
 
 // Keys only an admin may change: Finance IT admin, or a KPSC admin role.
 const SENSITIVE_SETTING_KEYS = new Set([
-  'kpsc_termii_api_key', 'ai_openai_key', 'ai_deepseek_key', 'kpsc_default_pin',
+  'kpsc_termii_api_key', 'kpsc_claude_routine_token', 'ai_openai_key', 'ai_deepseek_key', 'kpsc_default_pin',
   'rolePermissions', 'kpsc_role_permissions', 'kpsc_write_permissions', 'kpsc_delete_permissions',
   'googleDriveClientId',   // which Google app "Restore from Google Drive" signs in to
 ]);
 // Read-only flags computed by getSettings — never stored.
-const DERIVED_SETTING_KEYS = new Set(['kpsc_termii_api_key_set', 'ai_openai_key_set', 'ai_deepseek_key_set']);
+const DERIVED_SETTING_KEYS = new Set(['kpsc_termii_api_key_set', 'ai_openai_key_set', 'ai_deepseek_key_set', 'kpsc_claude_routine_token_set', 'kpsc_claude_routine_token_last4']);
 
 function canonicalSettingValue(v) {
   const stored = (v !== null && typeof v === 'object') ? JSON.stringify(v) : String(v ?? '');
@@ -7303,6 +7310,9 @@ async function saveSettingsAuthorized(DB, data, authz) {
   // A blank Termii key sent together with other SMS settings is the masked
   // "leave unchanged" field (older cached pages send it blank too) — keep the
   // stored key. Clearing is explicit: "Remove key" sends that key on its own.
+  if ('kpsc_claude_routine_token' in toSave && !String(toSave.kpsc_claude_routine_token ?? '').trim() && Object.keys(toSave).length > 1) {
+    delete toSave.kpsc_claude_routine_token;
+  }
   if ('kpsc_termii_api_key' in toSave && !String(toSave.kpsc_termii_api_key ?? '').trim() && Object.keys(toSave).length > 1) {
     delete toSave.kpsc_termii_api_key;
   }
@@ -8953,10 +8963,36 @@ async function setKpscAlertAuto(DB, id, status, note) {
     .bind(status, String(note || '').slice(0, 300), id).run();
 }
 
-async function notifyKpscAttention(DB, title, body) {
+const KPSC_CLAUDE_ROUTINE_URL = 'https://api.anthropic.com/v1/claude_code/routines/trig_011Ha1dCWqfWwueVYLVC1fQc/fire';
+
+// Wakes the Acting Chairman's Claude for one alert the rules could not settle.
+// Uses the key saved in KPSC Settings (or the CLAUDE_ROUTINE_TOKEN secret); without one it is skipped.
+async function fireKpscClaudeRoutine(DB, env, text) {
+  let token = '';
+  try { token = await getSettingValue(DB, 'kpsc_claude_routine_token'); } catch { /* fall back */ }
+  if (!token) token = String(env?.CLAUDE_ROUTINE_TOKEN || '').trim();
+  if (!token) return false;
+  try {
+    const res = await fetch(KPSC_CLAUDE_ROUTINE_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'anthropic-beta': 'experimental-cc-routine-2026-04-01',
+        'anthropic-version': '2023-06-01',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ text: String(text).slice(0, 500) }),
+    });
+    if (!res.ok) console.warn('[kpsc-auto] routine fire failed', res.status);
+    return res.ok;
+  } catch (e) { console.warn('[kpsc-auto] routine fire error', e?.message || e); return false; }
+}
+
+async function notifyKpscAttention(DB, env, title, body, wakeText) {
   try {
     await createNotification(DB, { title, body, type: 'warn', roles: ['it_admin'] });
   } catch (e) { console.warn('[kpsc-auto] notification failed', e?.message || e); }
+  await fireKpscClaudeRoutine(DB, env, wakeText);
 }
 
 async function runKpscBankAutomation(DB, env) {
@@ -8983,7 +9019,8 @@ async function runKpscBankAutomation(DB, env) {
     if (recorded) { await setKpscAlertAuto(DB, r.id, 'recorded', 'An expense of this amount is recorded'); continue; }
     if (r.auto_status !== 'asked') {
       await setKpscAlertAuto(DB, r.id, 'asked', 'Money went out: what was it for?');
-      await notifyKpscAttention(DB, 'KPSC: money left the bank', `${nairaText(r.amount)} went out on ${day} (${String(r.narration).slice(0, 80)}). What was it for? Record it in KPSC Finance.`);
+      await notifyKpscAttention(DB, env, 'KPSC: money left the bank', `${nairaText(r.amount)} went out on ${day} (${String(r.narration).slice(0, 80)}). What was it for? Record it in KPSC Finance.`,
+        `KPSC FirstBank alert needs you: debit ${nairaText(r.amount)} on ${String(r.alert_at)}, "${String(r.narration).slice(0, 120)}", balance ${nairaText(r.balance_after)}. Not a bank charge and no matching expense is recorded.`);
       summary.asked++;
     }
   }
@@ -9018,8 +9055,9 @@ async function runKpscBankAutomation(DB, env) {
       summary.deposited++;
     } else if (a.status !== 'asked') {
       await setKpscAlertAuto(DB, a.id, 'asked', p.reason);
-      await notifyKpscAttention(DB, 'KPSC: money came in that I could not match',
-        `${nairaText(a.amount)} came in on ${day} from "${String(a.narration).slice(0, 80)}". ${p.reason}. Record or confirm it in KPSC Finance.`);
+      await notifyKpscAttention(DB, env, 'KPSC: money came in that I could not match',
+        `${nairaText(a.amount)} came in on ${day} from "${String(a.narration).slice(0, 80)}". ${p.reason}. Record or confirm it in KPSC Finance.`,
+        `KPSC FirstBank alert needs you: credit ${nairaText(a.amount)} on ${a.alertAt}, "${String(a.narration).slice(0, 120)}", balance ${nairaText(a.balance)}. ${p.reason}.`);
       summary.asked++;
     }
   }
