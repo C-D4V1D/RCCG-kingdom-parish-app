@@ -3118,6 +3118,7 @@ async function routeApiRequest(context, { DB, url, method, path, parts, route, p
       if (method === 'POST' && param === 'rrr-total') return await rrrTotal(DB, env, request, body);
       if (method === 'POST' && param === 'ingest-bank-charge-email') return await ingestBankChargeEmail(DB, env, request, body);
       if (method === 'POST' && param === 'kpsc-wake-test') return await kpscWakeTest(DB, env, request);
+      if (method === 'POST' && param === 'kpsc-mail-webhook') return await kpscMailWebhook(DB, env, request, body);
       if (method === 'POST' && param === 'ingest-church-bank-charge-email') return await ingestChurchBankChargeEmail(DB, env, request, body);
     }
 
@@ -7276,6 +7277,7 @@ async function getSettings(DB) {
     out.kpsc_claude_routine_url_set = !!String(out.kpsc_claude_routine_url || '').trim();
     delete out.kpsc_claude_routine_token;
     delete out.kpsc_claude_routine_url;
+    delete out.kpsc_zoho_webhook_key;
   }
   delete out.kpsc_default_pin;
 
@@ -7284,7 +7286,7 @@ async function getSettings(DB) {
 
 // Keys only an admin may change: Finance IT admin, or a KPSC admin role.
 const SENSITIVE_SETTING_KEYS = new Set([
-  'kpsc_termii_api_key', 'kpsc_claude_routine_token', 'kpsc_claude_routine_url', 'ai_openai_key', 'ai_deepseek_key', 'kpsc_default_pin',
+  'kpsc_termii_api_key', 'kpsc_claude_routine_token', 'kpsc_claude_routine_url', 'kpsc_zoho_webhook_key', 'ai_openai_key', 'ai_deepseek_key', 'kpsc_default_pin',
   'rolePermissions', 'kpsc_role_permissions', 'kpsc_write_permissions', 'kpsc_delete_permissions',
   'googleDriveClientId',   // which Google app "Restore from Google Drive" signs in to
 ]);
@@ -9073,6 +9075,38 @@ async function fireKpscClaudeRoutine(DB, env, text) {
     try { const j = await res.json(); keys = j && typeof j === 'object' ? Object.keys(j) : []; } catch { /* not JSON */ }
     return { status: res.status, ok: res.ok, responseKeys: keys };
   } catch (e) { console.warn('[kpsc-auto] routine fire error', e?.message || e); return { status: 0, ok: false, error: 'network' }; }
+}
+
+// Zoho Mail outgoing webhook: Zoho posts each new FirstBank alert here the moment it
+// arrives, so the app handles it within seconds. The link carries a key saved in
+// settings (kpsc_zoho_webhook_key). The mailbox poller stays as a backup; both use
+// Zoho's message id, so an alert is never stored twice.
+function _timingSafeEqualStr(a, b) {
+  a = String(a || ''); b = String(b || '');
+  if (!a || a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+
+async function kpscMailWebhook(DB, env, request, body) {
+  const key = new URL(request.url).searchParams.get('key') || '';
+  const saved = await getSettingValue(DB, 'kpsc_zoho_webhook_key');
+  if (!_timingSafeEqualStr(key, saved)) return err('Unauthorized', 401);
+  let data = body && typeof body === 'object' && Object.keys(body).length ? body : null;
+  if (!data) {
+    try {
+      const raw = await request.text();
+      try { data = JSON.parse(raw); } catch { data = Object.fromEntries(new URLSearchParams(raw)); }
+    } catch { data = {}; }
+  }
+  const from = String(data.fromAddress || data.sender || data.from || '').trim();
+  const html = String(data.html || data.content || data.summary || '').trim();
+  const messageId = String(data.messageId || data.message_id || '').trim();
+  // Zoho's own test post when the webhook is saved, or any other mail: accept and ignore.
+  if (!/firstbanknigeria\.com/i.test(from) || !html || !messageId) return ok({ ok: true, ignored: true });
+  return await ingestBankChargeEmail(DB, env, request,
+    { subject: String(data.subject || ''), from, messageId, bodyText: html }, true);
 }
 
 // Connection test for the wake-up box: fires once with fixed test text using the
@@ -14615,9 +14649,11 @@ async function getEmailIngestLog(DB) {
   });
 }
 
-async function ingestBankChargeEmail(DB, env, request, body) {
-  const authErr = requireEmailIngestSecret(env, request);
-  if (authErr) return authErr;
+async function ingestBankChargeEmail(DB, env, request, body, trusted = false) {
+  if (!trusted) {
+    const authErr = requireEmailIngestSecret(env, request);
+    if (authErr) return authErr;
+  }
 
   if (!body || typeof body !== 'object') return err('Invalid JSON body', 400);
 
