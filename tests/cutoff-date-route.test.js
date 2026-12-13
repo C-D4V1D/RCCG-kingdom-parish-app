@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import { onRequest } from '../functions/api/[[route]].js';
 import { dublinToday, cutoffSignalMarkerKey } from '../functions/_lib/cutoff-date-signal.js';
 
-// Today is made the cut-off date; every day of the period has income, so every Sunday has its collection.
-const today = dublinToday();
+// A fixed weekday is made the cut-off date, and the job's clock is pinned to it. (Using the real
+// date made these tests fail every Sunday: the hourly job rightly skips a Sunday cut-off, which the
+// Sunday collection save sends instead; the last test covers that case on purpose.)
+// Every day of the period has income, so every Sunday has its collection.
+const today = '2026-10-21'; // a Wednesday
+const NOW = new Date(`${today}T10:00:00Z`).getTime();
 const [Y, M, D] = today.split('-').map(Number);
 const pad = n => String(n).padStart(2, '0');
 const prevM = M === 1 ? 12 : M - 1;
@@ -56,7 +60,8 @@ function makeDB({ failMarkerWrites = false, noSundays = false } = {}) {
   return DB;
 }
 
-async function runJob(DB, { boxOk = true } = {}) {
+async function runJob(DB, { boxOk = true, pin = true } = {}) {
+  if (pin) mock.timers.enable({ apis: ['Date'], now: NOW });
   const calls = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => { calls.push({ url: String(url), body: init?.body }); return boxOk ? new Response('ok') : new Response('no', { status: 500 }); };
@@ -64,7 +69,7 @@ async function runJob(DB, { boxOk = true } = {}) {
     const env = { DB, CRON_SECRET: 'cs', REMIT_WEBHOOK_URL: 'https://hooks.example/remit', REMIT_WEBHOOK_KEY: 'k' };
     const res = await onRequest({ request: new Request('https://example.com/api/internal/run-cutoff-date-signal', { method: 'POST', headers: { Authorization: 'Bearer cs' } }), env, waitUntil() {} });
     return { json: await res.json(), calls: calls.filter(c => c.url.startsWith('https://hooks.example')) };
-  } finally { globalThis.fetch = realFetch; }
+  } finally { globalThis.fetch = realFetch; if (pin) mock.timers.reset(); }
 }
 
 test('first run sends once and marks the period sent; the next hour sends nothing', async () => {
@@ -101,9 +106,9 @@ test('marker write failure: nothing is sent (no duplicate next hour)', async () 
 
 test('a pending claim held by a live run blocks a second run; a stale one (30 min+) can be reclaimed', async () => {
   const DB = makeDB();
-  DB.settings.set(KEY, 'pending:' + new Date().toISOString());
+  DB.settings.set(KEY, 'pending:' + new Date(NOW).toISOString());
   assert.equal((await runJob(DB)).calls.length, 0);
-  DB.settings.set(KEY, 'pending:' + new Date(Date.now() - 45 * 60 * 1000).toISOString());
+  DB.settings.set(KEY, 'pending:' + new Date(NOW - 45 * 60 * 1000).toISOString());
   assert.equal((await runJob(DB)).calls.length, 1);
 });
 
@@ -121,7 +126,7 @@ test('route: a cut-off date that is a Sunday sends nothing from the hourly job (
     assert.equal(dublinToday(), sun);
     const DB = makeDB();
     DB.settings.set('remCutoffDatesByYear', JSON.stringify({ 2026: Array(12).fill(20).map((v, i) => (i === 9 ? 25 : i === 8 ? 10 : v)) }));
-    const a = await runJob(DB);
+    const a = await runJob(DB, { pin: false });
     assert.equal(a.calls.length, 0); assert.equal(a.json.skipped, true); assert.match(a.json.reason, /Sunday/);
     assert.equal(DB.settings.has(cutoffSignalMarkerKey(sun)), false);
   } finally { mock.timers.reset(); }

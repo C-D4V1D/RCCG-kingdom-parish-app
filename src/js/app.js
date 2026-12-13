@@ -879,6 +879,7 @@ const DB = {
   addIncome(d)                 { return apiFetch('income','POST',d); },
   updateIncome(id,d)           { return apiFetch(`income/${id}`,'PUT',d); },
   deleteIncome(id)             { return apiFetch(`income/${id}`,'DELETE'); },
+  correctIncome(id,d)          { return apiFetch(`income-correct/${id}`,'POST',d); },
 
   getExpenses(full=false)      { return apiFetch('expenses'+(full?'?full=1':'')); },
   getBudget(month)             { return apiFetch(`budget?month=${encodeURIComponent(month)}`); },
@@ -1782,8 +1783,11 @@ function sumQuotaLines(lines){
  * @param {string} firstIncDateStr - date of the earliest income record (YYYY-MM-DD)
  * @param {string} asOfDateStr    - upper bound date (YYYY-MM-DD); typically today or period end
  */
-function accumQuotasAcrossPeriods(quotas, settings, allRems, firstIncDateStr, asOfDateStr){
+async function accumQuotasAcrossPeriods(quotas, settings, allRems, firstIncDateStr, asOfDateStr, opts){
   if(!firstIncDateStr || !asOfDateStr) return 0;
+  // opts.totalInputFor(from, to) gives the period's total input, so CSR Support takes the
+  // portal's small-month rate (200 when the month is 10,000 or less) here too.
+  const totalInputFor = opts && typeof opts.totalInputFor === 'function' ? opts.totalInputFor : null;
   const firstDate = parseYmdDate(firstIncDateStr);
   if(!firstDate) return 0;
 
@@ -1807,7 +1811,8 @@ function accumQuotasAcrossPeriods(quotas, settings, allRems, firstIncDateStr, as
     // Only include periods that overlap the range [firstIncDateStr, asOfDateStr].
     // getQuotaLinesForPeriod handles "cap at today" for the current period internally.
     if(pTo >= firstIncDateStr){
-      total += sumQuotaLines(getQuotaLinesForPeriod(quotas, pFrom, pTo));
+      const qOpts = totalInputFor ? { totalInput: await totalInputFor(pFrom, pTo) } : undefined;
+      total += sumQuotaLines(getQuotaLinesForPeriod(quotas, pFrom, pTo, qOpts));
     }
 
     if(scanMonth === 11){ scanYear++; scanMonth = 0; }
@@ -5900,8 +5905,23 @@ async function calcOutstandingRemittancesAsOf(asOfDate, { income, remittances, q
 
   const firstIncRec = allIncome.length > 0 ? allIncome[allIncome.length - 1] : null;
   const firstDateStr = (firstIncRec ? (firstIncRec.date || firstIncRec.createdAt || '') : '').slice(0, 10);
+  // Each period's total input, worked out the way the period's own remittance is, so the
+  // CSR Support small-month rate applies to the accumulated and the settled quotas alike
+  // (the two must use the same figure for a settled period, or they would not cancel).
+  const _totalInputCache = new Map();
+  const totalInputFor = async (pFrom, pTo) => {
+    const key = `${pFrom}|${pTo}`;
+    if(!_totalInputCache.has(key)){
+      const ppIncome = allIncome.filter(r => {
+        const d = String(r?.date || r?.dateNeeded || r?.createdAt || '').slice(0, 10);
+        return d && d >= pFrom && d <= pTo;
+      });
+      _totalInputCache.set(key, portalTotalInput(await calcRemittancesFromRecords(ppIncome, remRates)));
+    }
+    return _totalInputCache.get(key);
+  };
   const accumQuotas = firstIncRec
-    ? accumQuotasAcrossPeriods(quotas, settings, allRems, firstDateStr, asOfDate)
+    ? await accumQuotasAcrossPeriods(quotas, settings, allRems, firstDateStr, asOfDate, { totalInputFor })
     : 0;
 
   // A period is "settled" when it has at least one paid or written-off remittance with
@@ -5957,8 +5977,10 @@ async function calcOutstandingRemittancesAsOf(asOfDate, { income, remittances, q
   });
   const unsettledRemCalc = await calcRemittancesFromRecords(unsettledIncome, remRates);
   const unsettledIncomeRemDue = totalRemittanceDue(unsettledRemCalc);
-  const settledPeriodQuotas = settledPeriodRanges.reduce((sum, pp) =>
-    sum + sumQuotaLines(getQuotaLinesForPeriod(quotas, pp.from, pp.to)), 0);
+  let settledPeriodQuotas = 0;
+  for(const pp of settledPeriodRanges){
+    settledPeriodQuotas += sumQuotaLines(getQuotaLinesForPeriod(quotas, pp.from, pp.to, { totalInput: await totalInputFor(pp.from, pp.to) }));
+  }
   const unsettledQuotas = accumQuotas - settledPeriodQuotas;
   // Net out payments already made toward still-unsettled periods (e.g. Part A paid in
   // cash, Part B not yet due) — see calcUnsettledPeriodsSettledAmount for the rationale.
@@ -8078,6 +8100,7 @@ async function viewIncome(id){
     ${deposits.length?`<div style="margin-top:8px"><div style="font-size:11px;font-weight:600;color:var(--text3);margin-bottom:4px">Deposits recorded against this collection</div>${deposits.map(d=>`<div style="font-size:12px;color:var(--text2);padding:4px 0;border-bottom:1px solid var(--border-light,#f0f0f0)"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span>${fmt(d.amount)} via ${d.depositMethod?.replace('_',' ')||'—'} on ${fmtDate(d.date)}</span><span>${d.reference?'Ref: '+d.reference:''}</span>${depositVerificationBadge(d)} ${depositActionButtons(d)}</div>${d.aiNotes?`<div style="font-size:10px;color:var(--text3);margin-top:2px;padding-left:4px">${d.aiNotes}</div>`:''}</div>`).join('')}</div>`:''}
     <div class="modal-footer">
     ${canAction('income_delete')?`<button class="btn btn-danger" style="margin-right:auto" onclick="closeModal();App.confirmDeleteIncome('${r.id}')">🗑 Delete</button>`:''}
+    ${canAction('income_delete')&&isSunday&&!isSatellite()?`<button class="btn" onclick="closeModal();App.confirmCorrectIncome('${r.id}')">✏️ Correct amounts</button>`:''}
     <button class="btn" onclick="closeModal()">Close</button>
     ${canAction('income_deposit')&&cashHeld>0.5&&((sundayCycle&&sundayCycle.stillWithAccountant>0.5)||(!isSunday&&cashHeld>0.5))?`<button class="btn btn-primary" onclick="closeModal();App.confirmDeposit('${r.id}')">Record Cash Deposit</button>`:''}</div>`);
 }
@@ -8108,6 +8131,107 @@ async function showCashPoolModal(){
       <button class="btn" onclick="closeModal()">Close</button>
       ${canAction('income_deposit')&&summary.closingBalance>0.5?`<button class="btn btn-primary" onclick="closeModal();App.confirmBulkDeposit()">Record Cash Deposit</button>`:''}
     </div>`);
+}
+
+// income-correct-20261213: the IT administrator corrects a saved Sunday's amounts through the app (for example
+// a special thanksgiving counted into the Sunday by mistake), instead of a direct database edit. The server
+// re-checks the PIN, refuses once the Sunday's cash may already be banked, notes the change on the record and
+// signals the Clerk, which updates the group and refreshes any check already sent for that month.
+async function confirmCorrectIncome(id){
+  if(!canAction('income_delete') || isSatellite()){ showAlert('Access denied.','danger'); return; }
+  const [allInc, allCash] = await Promise.all([DB.getIncome(), DB.getCashTransactions()]);
+  const r = (allInc||[]).find(x=>x.id===id);
+  if(!r || (r.source && r.source!=='sunday_collection')){ showAlert('Only a Sunday collection can be corrected.','danger'); return; }
+  const day = String(r.date||'').slice(0,10);
+  const banked = (allCash||[]).some(t=>t.type==='cash_deposit' && ((t.cashCycleIncomeRef||'')===r.id || t.incomeRef===r.id || String(t.date||'').slice(0,10)>=day));
+  if(banked){
+    showModal(`
+      <button class="modal-close" onclick="closeModal()">✕</button>
+      <div class="modal-title">✏️ Correct ${fmtDateShort(day)} Sunday</div>
+      <div class="alert alert-warn"><span class="alert-icon">⚠</span><span>A cash deposit has been recorded on or after this Sunday, so its cash may already be in the bank. It can no longer be corrected here. Ask the IT administrator to adjust it with a separate entry.</span></div>
+      <div class="modal-footer"><button class="btn" onclick="closeModal()">Close</button></div>`);
+    return;
+  }
+  const rows = BUILTIN_INCOME_TYPES.map(t=>`
+    <div class="form-group" style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+      <label class="form-label" style="flex:1;margin:0">${esc(t.label)}</label>
+      <input type="number" min="0" step="0.01" class="form-input cor-amt" style="max-width:150px" data-key="${t.key}" data-old="${Number(r[t.key]||0)}" value="${Number(r[t.key]||0)}" oninput="App._correctIncomeLive()" />
+    </div>`).join('');
+  showModal(`
+    <button class="modal-close" onclick="closeModal()">✕</button>
+    <div class="modal-title">✏️ Correct ${fmtDateShort(day)} Sunday</div>
+    <div style="font-size:12px;color:var(--text2);line-height:1.6;margin-bottom:12px">Change only the amounts that were recorded wrongly. The bank transfer and petty cash parts stay as they are. The change is noted on the record, and the Clerk updates the group and any remittance check already sent for this month.</div>
+    ${rows}
+    <div class="status-row" style="border-top:2px solid var(--border);margin-top:6px"><div class="status-row-label fw-bold">Total collection</div><div class="status-row-amt" id="cor_total" data-old="${Number(r.totalCollection||0)}">${fmt(r.totalCollection||0)}</div></div>
+    <div id="cor_change" class="fs-12 text-muted" style="margin:4px 0 10px"></div>
+    <div id="cor_move_box" style="display:none;margin-bottom:10px">
+      <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px"><input type="checkbox" id="cor_move" onchange="App._correctIncomeLive()" /> <span>Record the amount taken off as other income (kept locally, not remitted), for example a special thanksgiving</span></label>
+      <div id="cor_move_fields" style="display:none;margin-top:8px">
+        <input type="text" id="cor_move_label" class="form-input" placeholder="Name, for example Annual Thanksgiving" maxlength="120" style="margin-bottom:6px" />
+        <input type="number" id="cor_move_amt" class="form-input" min="0" step="0.01" placeholder="Amount" />
+      </div>
+    </div>
+    <div class="form-group"><label class="form-label">Why is this being corrected?</label><input type="text" id="cor_reason" class="form-input" maxlength="300" placeholder="For example: Annual Thanksgiving was counted into the Sunday" /></div>
+    <div class="form-group"><label class="form-label">Enter your IT Admin PIN to confirm</label><input type="password" id="cor_pin" class="form-input" maxlength="6" placeholder="••••••" inputmode="numeric" /></div>
+    <div class="modal-footer">
+      <button class="btn" onclick="closeModal()">Cancel</button>
+      <button id="cor_btn" class="btn btn-primary" onclick="App.submitCorrectIncome('${r.id}',this)">Save correction</button>
+    </div>`);
+  _correctIncomeLive();
+}
+
+function _correctIncomeLive(){
+  const inputs=[...document.querySelectorAll('.cor-amt')];
+  let delta=0;
+  for(const el of inputs){ const v=Number(el.value); if(Number.isFinite(v)) delta+=v-Number(el.dataset.old||0); }
+  delta=Math.round(delta*100)/100;
+  const totEl=document.getElementById('cor_total'); if(!totEl) return;
+  const oldT=Number(totEl.dataset.old||0);
+  totEl.textContent=fmt(oldT+delta);
+  const ch=document.getElementById('cor_change');
+  if(ch) ch.textContent = Math.abs(delta)<0.005 ? 'No change yet.' : `Change: ${delta>0?'+':'−'}${fmt(Math.abs(delta))} (was ${fmt(oldT)})`;
+  const box=document.getElementById('cor_move_box');
+  if(box) box.style.display = delta < -0.005 ? '' : 'none';
+  const mv=document.getElementById('cor_move');
+  if(mv && delta >= -0.005) mv.checked=false;
+  const mf=document.getElementById('cor_move_fields');
+  if(mf) mf.style.display = mv?.checked ? '' : 'none';
+  const ma=document.getElementById('cor_move_amt');
+  if(ma && mv?.checked && !ma.value) ma.value = String(Math.abs(delta));
+}
+
+async function submitCorrectIncome(id, btn=null){
+  if(!canAction('income_delete') || isSatellite()){ showAlert('Access denied.','danger'); return; }
+  const amounts={};
+  for(const el of document.querySelectorAll('.cor-amt')){
+    const v=Number(el.value);
+    if(el.value==='' || !Number.isFinite(v) || v<0){ showAlert('Each amount must be a number of 0 or more.','danger'); return; }
+    if(Math.abs(v-Number(el.dataset.old||0))>=0.005) amounts[el.dataset.key]=Math.round(v*100)/100;
+  }
+  if(!Object.keys(amounts).length){ showAlert('Nothing was changed.','warn'); return; }
+  const reason=(document.getElementById('cor_reason')?.value||'').trim();
+  if(reason.length<5){ showAlert('Say briefly why this Sunday is being corrected.','danger'); return; }
+  const pin=(document.getElementById('cor_pin')?.value||'').trim();
+  if(!pin){ showAlert('Please enter your PIN.','danger'); return; }
+  const body={ amounts, reason, pin };
+  if(document.getElementById('cor_move')?.checked){
+    const amount=Number(document.getElementById('cor_move_amt')?.value);
+    const label=(document.getElementById('cor_move_label')?.value||'').trim();
+    if(!(amount>0) || !label){ showAlert('Give the other income a name and an amount, or untick it.','danger'); return; }
+    body.moveToOther={ amount, label };
+  }
+  const restore=setBtnLoading(btn,'Saving…');
+  try{
+    const res=await DB.correctIncome(id, body);
+    DB.addAudit('income_corrected', res?.note || `Sunday ${id} corrected`, state.user?.name);
+    DB.addNotification('Sunday corrected', `${state.user?.name} corrected the ${fmtDateShort(res?.date||'')} Sunday: total ${fmt(res?.totalBefore||0)} → ${fmt(res?.totalAfter||0)}`, 'warn');
+    closeModal();
+    showAlert(`Sunday corrected: total ${fmt(res?.totalBefore||0)} → ${fmt(res?.totalAfter||0)}${res?.movedToOther?`, ${fmt(res.movedToOther)} recorded as other income`:''}.`, 'success');
+    renderIncome();
+  }catch(e){
+    restore();
+    showAlert(String(e?.message||'The correction could not be saved.'), 'danger');
+  }
 }
 
 function confirmDeleteIncome(id){
@@ -22855,7 +22979,7 @@ return {
   attendancePeriodReport, attConfirmSubmitFurther, attSubmitFurther, attPrint,
   onMonthChange, setIncomeTab, setBudgetMonth, toggleLineExpenses, toggleBudgetBreakdown, openBudgetBreakdown, generateBudget, rebuildBudgetPlan, acceptBudgetPlan, reopenBudgetPlan, editBudgetPlan, saveBudgetPlan, cancelBudgetEdit, budgetEditRecalc, budgetEditRemoveLine, budgetEditAddLine, checkBudgetAfford, toggleBudgetKnownBillsEditor, budgetKnownBillAdd, budgetKnownBillRemove, budgetKnownBillsUseSuggestion, saveBudgetKnownBills, showIncomeForm, updateIncomeTotal, updateIncomeCashBreakdown, addBankTransferRow, updateBankTransferTotal, retryDepositVerification, manuallyApproveDeposit, correctDepositAmount, submitDepositCorrection, deleteDepositRecord, submitIncome,
   showOtherIncomeForm, submitOtherIncome,
-  viewIncome, showCashPoolModal, confirmDeleteIncome, submitDeleteIncome, _previewDepPhoto, correctIncomeDeposit, reconcileCashWithAccountant, submitReconcileCash, confirmDeposit, submitCashDeposit, confirmBulkDeposit, submitBulkDeposit, _onBulkDepBankLineChange, showRemittancePaymentModal, setRemHistPage, _remHistoryPage: remHistoryPage, _rrrRoundingLine: rrrRoundingLine, submitRemittance, showRemCutoffModal, saveRemCutoffDates, toggleRemCutoff, onRemDatesChange, onRemMethodChange, onRemReceiptPicked, onRemReceiptChange, _remReceiptPlan: remReceiptPlan, onRemSplitChange, onAreaTotalChange, toggleRemShareAdjust, gotoSatellitePool, printRemittanceReport, shareRemittanceReport, approveRemittance, deleteRemittance,
+  viewIncome, showCashPoolModal, confirmDeleteIncome, submitDeleteIncome, confirmCorrectIncome, _correctIncomeLive, submitCorrectIncome, _previewDepPhoto, correctIncomeDeposit, reconcileCashWithAccountant, submitReconcileCash, confirmDeposit, submitCashDeposit, confirmBulkDeposit, submitBulkDeposit, _onBulkDepBankLineChange, showRemittancePaymentModal, setRemHistPage, _remHistoryPage: remHistoryPage, _rrrRoundingLine: rrrRoundingLine, submitRemittance, showRemCutoffModal, saveRemCutoffDates, toggleRemCutoff, onRemDatesChange, onRemMethodChange, onRemReceiptPicked, onRemReceiptChange, _remReceiptPlan: remReceiptPlan, onRemSplitChange, onAreaTotalChange, toggleRemShareAdjust, gotoSatellitePool, printRemittanceReport, shareRemittanceReport, approveRemittance, deleteRemittance,
   showForgivenessCorrection, submitForgivenessCorrection, reviewForgivenessCorrection, decideForgivenessCorrection,
   showForgiveLoan, submitForgiveness, reviewForgiveness, decideForgiveness,
   showLoans, showLoanForm, submitLoan, acknowledgeLoan, acknowledgeLoanRepayment, showRejectLoan, submitRejectLoan, showLoanRepaymentForm, submitLoanRepayment, viewLoanReceipt,
