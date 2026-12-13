@@ -86,7 +86,7 @@ test('bundle: valid shell, SHA256SUMS matches, INSTALL-ORDER lists it as step 25
   const r = spawnSync('sha256sum', ['-c', '--quiet', 'SHA256SUMS'], { cwd: BUNDLE, encoding: 'utf8' });
   if (!r.error) assert.equal(r.status, 0, r.stdout + r.stderr);
   const rows = fs.readFileSync(path.join(REPO, 'box/INSTALL-ORDER.md'), 'utf8').split('\n').filter(l => /^\| \d+ \|/.test(l));
-  assert.match(rows[rows.length - 1], /^\| 25 \| `followticks-20261003`/);
+  assert.ok(rows.some(l => /^\| 25 \| `followticks-20261003`/.test(l)), 'step 25 is followticks-20261003');
   const install = fs.readFileSync(path.join(BUNDLE, 'install.sh'), 'utf8');
   assert.match(install, /-ge 0725/);
   assert.match(install, /--check/);
