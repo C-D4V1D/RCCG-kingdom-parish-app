@@ -56,6 +56,7 @@ Download each folder from `https://raw.githubusercontent.com/C-D4V1D/RCCG-kingdo
 | 23 | `remitinfo-20261003` | `bash install.sh` |
 | 24 | `srcdocinfo-20261003` | `bash install.sh` |
 | 25 | `followticks-20261003` | `bash install.sh` |
+| 26 | `csrtier-20261213` | `bash install.sh` |
 
 In a fresh build the retired steps print a "re-run afterwards" warning. You can ignore it there, because the later steps
 come next anyway. Add every new installer to the end of this table in the same PR that adds it.
@@ -110,6 +111,10 @@ of the live files (after step 23); `INSTALL-ORDER.sha256` lists the result, so i
 the scheduler's memo back-up follows the memo "Days to check") changes `tools/clerkcfg.py`, `tools/reminders.py` and
 `telegram/srcdoc/boxsched.py`. Its `patch.py` was run on copies of the live files (after step 24); `INSTALL-ORDER.sha256`
 lists the result, so it lists 46 files.
+
+`csrtier-20261213` (step 26: the box's app check gives CSR Support the RCCG portal's small-month rate, ₦200 when
+the month's total input is ₦10,000 or less) changes only `rccg-remit/compute-remit.js`, which `INSTALL-ORDER.sha256`
+does not list, so that file list is unchanged.
 
 ## Making a box change
 
