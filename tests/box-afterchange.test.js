@@ -134,3 +134,17 @@ test('the command line: --dry-run says what it would do and changes nothing', ()
   assert.deepEqual(JSON.parse(out[0]), ['would-refresh', 'would refresh 2026-11-23..2026-12-13 (2026-12)']);
   assert.equal(done.filter(d => d[0] === 'check').length, 0);
 });
+
+test('a Generate RRR that takes the lock first wins: the refresh reads the run again under the lock and sends nothing', () => {
+  const { out, done } = stubbed({ '2026-11-23..2026-12-13': { month: '2026-12', status: 'awaiting-reply' } }, `
+import fcntl, threading, time
+held = open(os.path.join(M.MD, "lock"), "w"); fcntl.flock(held, fcntl.LOCK_EX)
+res = []
+t = threading.Thread(target=lambda: res.append(C.refresh_kingdom("2026-12", "David", "race test")))
+t.start(); time.sleep(0.4)
+M.wjson(M.STATE, {"2026-11-23..2026-12-13": {"month": "2026-12", "status": "done", "rrr": {"code": "1"}}})
+held.close(); t.join(10)
+print(json.dumps(res[0]))`.replace(/^import fcntl/m, 'import os, fcntl'));
+  assert.equal(JSON.parse(out[0])[0], 'closed');
+  assert.equal(done.filter(d => d[0] === 'check' || d[0] === 'checklist').length, 0);
+});
