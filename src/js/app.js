@@ -1657,8 +1657,45 @@ function quotaOverrideForPeriod(quota, periodKey){
   return Math.round(v * 100) / 100;
 }
 
-function getQuotaLinesForPeriod(quotas, fromDate, toDate){
+/**
+ * The RCCG portal charges CSR Support at a reduced ₦200 in any month where the parish's
+ * total input (everything posted to the portal for that month) is ₦10,000 or less; above
+ * that it charges the normal fixed amount (₦1,000 for a parish, more for an HQ). Seen on
+ * every Anambra Province 5 parish, Sep–Dec 2026: ₦10,000 → ₦200, ₦10,050 → ₦1,000.
+ * The portal's own configuration does not show this tier, so the app models it here.
+ */
+const CSR_SMALL_MONTH_LIMIT = 10000;
+const CSR_SMALL_MONTH_AMOUNT = 200;
+function isCsrSupportQuotaLabel(label){
+  return /\bcsr\s*support\b/i.test(String(label||''));
+}
+
+/** The month's total input as the portal counts it: every category's collection total. */
+function portalTotalInput(rem){
+  return (rem?.lines||[]).reduce((s,l)=>s+(Number(l?.total)||0),0);
+}
+
+/**
+ * The CSR Support amount for a period: ₦200 when the period's total input is known and is
+ * ₦10,000 or less, otherwise the given amount. Only ever lowers it, and never below ₦200.
+ */
+function csrSmallMonthAmount(label, amount, totalInput){
+  if(!isCsrSupportQuotaLabel(label)) return null;
+  const input=Number(totalInput);
+  if(totalInput===null || totalInput===undefined || totalInput==='' || !isFinite(input)) return null;
+  if(input > CSR_SMALL_MONTH_LIMIT) return null;
+  if(!(Number(amount) > CSR_SMALL_MONTH_AMOUNT)) return null;
+  return CSR_SMALL_MONTH_AMOUNT;
+}
+
+/**
+ * opts.totalInput: the period's total input (portalTotalInput of its remittance calc). When
+ * given, CSR Support follows the portal's small-month rule (csrSmallMonthAmount). A per-period
+ * override always wins over the rule.
+ */
+function getQuotaLinesForPeriod(quotas, fromDate, toDate, opts){
   const list=Array.isArray(quotas)?quotas:[];
+  const totalInput=opts && typeof opts==='object' ? opts.totalInput : undefined;
   const from=parseYmdDate(fromDate);
   const toRaw=parseYmdDate(toDate);
   const now=new Date();
@@ -1680,7 +1717,8 @@ function getQuotaLinesForPeriod(quotas, fromDate, toDate){
     // is global and every unpaid period is recomputed from it, so simply editing the
     // monthly amount would rewrite history.
     const override=quotaOverrideForPeriod(q, periodKey);
-    const periodAmount=override === null ? monthly : override;
+    const smallMonth=override === null ? csrSmallMonthAmount(label, monthly, totalInput) : null;
+    const periodAmount=override !== null ? override : (smallMonth !== null ? smallMonth : monthly);
 
     // Not configured at all — nothing to charge and nothing to explain.
     if(!(monthly>0) && !(periodAmount>0)) return null;
@@ -1696,13 +1734,16 @@ function getQuotaLinesForPeriod(quotas, fromDate, toDate){
 
     const common={ label, section:'quota', monthlyAmount:periodAmount, baseMonthlyAmount:monthly,
                    isWaived:false, isOverridden:override !== null, overrideAmount:override,
+                   isSmallMonthRate:smallMonth !== null,
                    periodKey, quotaIndex };
     if(!canProrate){
-      return { ...common, amount:periodAmount, isProrated:false, basis:'Fixed remittance-period amount' };
+      return { ...common, amount:periodAmount, isProrated:false,
+               basis: smallMonth !== null ? 'Portal rate for a month of ₦10,000 or less' : 'Fixed remittance-period amount' };
     }
     if(periodSundays<=0) return null;
     const amount = periodAmount * (coveredSundays / periodSundays);
-    const basis = `Proportion of ${coveredSundays} of ${periodSundays} Sundays in the rem. period.`;
+    const basis = (smallMonth !== null ? 'Portal rate for a month of ₦10,000 or less. ' : '')
+      + `Proportion of ${coveredSundays} of ${periodSundays} Sundays in the rem. period.`;
     return { ...common, amount, isProrated:true, basis };
   }).filter(Boolean);
 }
@@ -4440,7 +4481,8 @@ async function renderDashboard(){
   const dashQuotaLines=getQuotaLinesForPeriod(
     dashQuotas,
     useRemPeriod ? dashPeriodFrom : dashMonthStart,
-    useRemPeriod ? dashPeriodTo : dashMonthEnd
+    useRemPeriod ? dashPeriodTo : dashMonthEnd,
+    { totalInput: portalTotalInput(remittances) }
   );
   const dashRegionalAmt  = dashQuotaLines.find(q=>q.label.toLowerCase().includes('regional contribution'))?.amount||0;
   const dashMummyLine    = dashQuotaLines.find(q=>isMummyQuotaLabel(q.label));
@@ -4847,7 +4889,7 @@ async function renderDashboard(){
     const mTotal=mInc.reduce((s,r)=>s+(r.totalCollection||0),0);
     if(!mTotal) return {netLocal:0,retentionRate:null};
     const mRem=await calcRemittancesFromRecords(mInc);
-    const mNet=mRem.netLocal-sumQuotaLines(getQuotaLinesForPeriod(dashQuotas, quotaFrom, quotaTo));
+    const mNet=mRem.netLocal-sumQuotaLines(getQuotaLinesForPeriod(dashQuotas, quotaFrom, quotaTo, { totalInput: portalTotalInput(mRem) }));
     return {netLocal:mNet,retentionRate:mNet/mTotal};
   }));
   const trendData = [];
@@ -5898,7 +5940,7 @@ async function calcOutstandingRemittancesAsOf(asOfDate, { income, remittances, q
         return d && d >= pFrom && d <= pTo;
       });
       const ppRemCalc = await calcRemittancesFromRecords(ppIncome, remRates);
-      const ppQuotaTotal = sumQuotaLines(getQuotaLinesForPeriod(quotas, pFrom, pTo));
+      const ppQuotaTotal = sumQuotaLines(getQuotaLinesForPeriod(quotas, pFrom, pTo, { totalInput: portalTotalInput(ppRemCalc) }));
       ppTrueDue = totalRemittanceDue(ppRemCalc, ppQuotaTotal);
     }
     const shortfall = Math.max(0, ppTrueDue - ppPaid - ppWrittenOff);
@@ -6242,7 +6284,7 @@ async function buildBudgetPack(targetMonthKey){
     const periodExpenses = allExpenses
       .filter(e=>budgetInRange(e, range) && e.category!=='reconciliation' && engine.isCountableExpense(e, { mode:'history' }));
     const rem = await calcRemittancesFromRecords(periodIncome);
-    const quotaAmt = sumQuotaLines(getQuotaLinesForPeriod(quotaList, range.from, range.to));
+    const quotaAmt = sumQuotaLines(getQuotaLinesForPeriod(quotaList, range.from, range.to, { totalInput: portalTotalInput(rem) }));
     const sundayIncome = Math.max(0, Math.round((rem.netLocal||0) - quotaAmt));
     const remittanceDue = Math.round(totalRemittanceDue(rem, quotaAmt));
     // Same rule as the Dashboard's "Other Income (not remitted)" card — records with no
@@ -7609,7 +7651,7 @@ async function renderIncomeSummary(records){
   const monthEnd=(state.year===new Date().getFullYear() && state.month===new Date().getMonth())
     ? ymdLocal(new Date())
     : ymdLocal(new Date(state.year,state.month+1,0));
-  const quotaLines = getQuotaLinesForPeriod(quotas, ymdLocal(new Date(state.year,state.month,1)), monthEnd);
+  const quotaLines = getQuotaLinesForPeriod(quotas, ymdLocal(new Date(state.year,state.month,1)), monthEnd, { totalInput: portalTotalInput(rem) });
   const quotasTotal = sumQuotaLines(quotaLines);
   const trueNetLocal = rem.netLocal - quotasTotal;
   return `
@@ -9170,7 +9212,7 @@ async function renderRemittances(){
     { label:`Province Rebate (${Math.round(rr.provinceRebate*100)}% of Local Retained Tithes)`, amount:rem.provinceRebate, section:'province' }
   ]:[];
 
-  const quotaLines=getQuotaLinesForPeriod(quotas, fromDate, toDate);
+  const quotaLines=getQuotaLinesForPeriod(quotas, fromDate, toDate, { totalInput: portalTotalInput(rem) });
 
   const levyLines=[
     rem.crmAddon>0   ?{ label:`CRM Add-on → National HQ (${Math.round((rr.crmAddon||0)*100)}% of CRM)`,                     amount:rem.crmAddon,    section:'levy', pct:Math.round((rr.crmAddon||0)*100) }:null,
@@ -10065,7 +10107,7 @@ async function showRemittancePaymentModal(part){
   const income=filterByDateRange(allIncome, fromDate, toDate);
   const rem=await calcRemittancesFromRecords(income);
   const rr=await getRemRates();
-  const quotaLines=getQuotaLinesForPeriod(quotas, fromDate, toDate);
+  const quotaLines=getQuotaLinesForPeriod(quotas, fromDate, toDate, { totalInput: portalTotalInput(rem) });
   const rccgQuotaLines=quotaLines.filter(q=>!isMummyQuotaLabel(q.label));
   const mummyQuotaLines=quotaLines.filter(q=>isMummyQuotaLabel(q.label));
 
@@ -11207,7 +11249,7 @@ async function printRemittanceReport(fromOverride, toOverride){
   const rem=await calcRemittancesFromRecords(income);
   const rr=await getRemRates();
   const churchName=settings.churchName||'RCCG Kingdom Parish, Aguleri';
-  const quotaLines=getQuotaLinesForPeriod(quotas, fromDate, toDate);
+  const quotaLines=getQuotaLinesForPeriod(quotas, fromDate, toDate, { totalInput: portalTotalInput(rem) });
 
   // Separate "Zonal Mummy Stipend" (pastoral stipend) from RCCG-authority quotas
   const rccgQuotas=quotaLines.filter(q=>!isMummyQuotaLabel(q.label));
@@ -11510,7 +11552,7 @@ async function shareRemittanceReport(fromOverride, toOverride){
     const rem=await calcRemittancesFromRecords(income);
     const rr=await getRemRates();
     const churchName=settings.churchName||'RCCG Kingdom Parish, Aguleri';
-    const quotaLines=getQuotaLinesForPeriod(quotas, fromDate, toDate);
+    const quotaLines=getQuotaLinesForPeriod(quotas, fromDate, toDate, { totalInput: portalTotalInput(rem) });
     const rccgQuotas=quotaLines.filter(q=>!isMummyQuotaLabel(q.label));
     const mummyQuotas=quotaLines.filter(q=>isMummyQuotaLabel(q.label));
     const totalCollected=rem.lines.reduce((s,l)=>s+(l.total||0),0);
@@ -11704,7 +11746,7 @@ async function buildMonthlyStatementData(fromDate, toDate){
   const expenses=filterByDateRange(allExpenses,fromDate,toDate).filter(e=>isLoggedExpense(e));
   const rem=await calcRemittancesFromRecords(income);
   const quotaList=getQuotaList(settings);
-  const quotaLines=getQuotaLinesForPeriod(quotaList, fromDate, toDate);
+  const quotaLines=getQuotaLinesForPeriod(quotaList, fromDate, toDate, { totalInput: portalTotalInput(rem) });
   const totalFixedQuotas=sumQuotaLines(quotaLines);
   // 'gift' transfers from the satellite pool (surplus the satellites left for the parish)
   // are genuinely parish income once transferred — see summarizeSatelliteFunds/
@@ -16827,7 +16869,7 @@ async function generateMonthlyReport(){
   const pendingExpCount=0;
   const rem=await calcRemittancesFromRecords(income);
   const quotaList=getQuotaList(settings);
-  const quotaLines=getQuotaLinesForPeriod(quotaList, fromDate, toDate);
+  const quotaLines=getQuotaLinesForPeriod(quotaList, fromDate, toDate, { totalInput: portalTotalInput(rem) });
   const totalFixedQuotas=sumQuotaLines(quotaLines);
   // 'gift' transfers from the satellite pool are genuine parish income once
   // transferred — folded into totalIncome for reporting here only. See the matching
@@ -17127,7 +17169,7 @@ async function generateQuarterlyReport(){
     // multi-month or prorated quotas relative to the Monthly Statement.
     const monthStartYmd=ymdLocal(new Date(y,m,1));
     const monthEndYmd=ymdLocal(new Date(y,m+1,0));
-    const monthQuotasTotal=sumQuotaLines(getQuotaLinesForPeriod(quotaList, monthStartYmd, monthEndYmd));
+    const monthQuotasTotal=sumQuotaLines(getQuotaLinesForPeriod(quotaList, monthStartYmd, monthEndYmd, { totalInput: portalTotalInput(rem) }));
     const totalRemDue=totalRemittanceDue(rem, monthQuotasTotal);
     const trueNetLocal=rem.netLocal-monthQuotasTotal;
     const netSurplus=total-totalRemDue-exp;
@@ -20603,6 +20645,7 @@ async function satLoadPeriod(){
     if(!s.rec) continue;
     s.collected = Number(s.rec.totalCollection||0);
     const rem = await calcRemittances(s.rec, rr);
+    s.input = portalTotalInput(rem);
     s.remit = satRemitTotal(rem);
     // Local (Part B) share: Thanksgiving splits paid directly to the Area/Zonal
     // Pastor, Parish Pastor and Ministers — never sent through the RCCG portal.
@@ -20611,7 +20654,8 @@ async function satLoadPeriod(){
     s.remitLocal = (rem.totalArea||0) + (rem.totalPastor||0) + (rem.totalMinisters||0);
     s.keep = s.collected - s.remit;
   }
-  const quotaLines = getQuotaLinesForPeriod(getQuotaList(settings), range.from, range.to);
+  const quotaLines = getQuotaLinesForPeriod(getQuotaList(settings), range.from, range.to,
+    { totalInput: sundays.reduce((a,s)=>a+(s.input||0), 0) });
   const quotas = sumQuotaLines(quotaLines);
   // Mummy-labelled quotas are Part B (paid locally); every other quota line goes
   // through the portal — mirrors the Part A/B quota split on the Remittances page.
@@ -22843,6 +22887,7 @@ return {
   _countSundaysInRange: countSundaysInRange,
   _buildSundayWeekBounds: buildSundayWeekBounds, _getQuotaLinesForPeriod: getQuotaLinesForPeriod,
   _quotaPeriodKey: quotaPeriodKey,
+  _portalTotalInput: portalTotalInput, _csrSmallMonthAmount: csrSmallMonthAmount,
   _quotaOverrideForPeriod: quotaOverrideForPeriod,
   _payableQuotaLines: payableQuotaLines,
   _quotaPeriodLabel: quotaPeriodLabel,
