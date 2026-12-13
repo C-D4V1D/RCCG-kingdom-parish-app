@@ -23,7 +23,7 @@ const file = root => fs.readFileSync(path.join(root, 'tools/satmonthend.py'), 'u
 test('bundle: valid shell, SHA256SUMS matches, INSTALL-ORDER lists it as step 28, nothing sent on install, no personal data', () => {
   for (const f of ['install.sh', 'undo.sh']) assert.equal(spawnSync('bash', ['-n', path.join(BUNDLE, f)]).status, 0, f);
   const sums = fs.readFileSync(path.join(BUNDLE, 'SHA256SUMS'), 'utf8').trim().split('\n').map(l => l.split(/\s+/)[1]).sort();
-  assert.deepEqual(sums, fs.readdirSync(BUNDLE).filter(f => f !== 'SHA256SUMS').sort());
+  assert.deepEqual(sums, fs.readdirSync(BUNDLE).filter(f => f !== 'SHA256SUMS' && f !== '__pycache__').sort());
   const r = spawnSync('sha256sum', ['-c', '--quiet', 'SHA256SUMS'], { cwd: BUNDLE, encoding: 'utf8' });
   if (!r.error) assert.equal(r.status, 0, r.stdout + r.stderr);
   const rows = fs.readFileSync(path.join(REPO, 'box/INSTALL-ORDER.md'), 'utf8').split('\n').filter(l => /^\| \d+ \|/.test(l));
@@ -31,7 +31,7 @@ test('bundle: valid shell, SHA256SUMS matches, INSTALL-ORDER lists it as step 28
   const install = fs.readFileSync(path.join(BUNDLE, 'install.sh'), 'utf8');
   assert.match(install, /-ge 0725/);
   assert.doesNotMatch(install, /send_msg|mailer|ensure_running/, 'the installer must not send or restart anything');
-  for (const f of fs.readdirSync(BUNDLE)) {
+  for (const f of fs.readdirSync(BUNDLE).filter(f => f !== '__pycache__')) {
     assert.doesNotMatch(fs.readFileSync(path.join(BUNDLE, f), 'utf8'), /[\w.+-]+@[\w-]+\.[\w.]+/, f + ' has an email address');
   }
 });
