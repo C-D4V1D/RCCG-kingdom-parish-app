@@ -20,7 +20,7 @@ ROOT = os.environ.get("CLERK_ROOT", "/workspace")
 MARK = "csrtier-20261213"
 FILE = "rccg-remit/compute-remit.js"
 OLD = "  const quotaLines = X.getQuotaLinesForPeriod(quotas, from, to);"
-NEW = ("  // csrtier-20261213: the month's total input, so CSR Support follows the portal's small-month rate\n"
+NEW = ("// csrtier-20261213: the month's total input, so CSR Support follows the portal's small-month rate\n"
        "  const totalInput = (rem.lines || []).reduce((s, l) => s + (Number(l && l.total) || 0), 0);\n"
        "  const quotaLines = X.getQuotaLinesForPeriod(quotas, from, to, { totalInput });")
 
