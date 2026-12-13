@@ -133,6 +133,17 @@ export async function postSundayRecord(env, payload) {
   return postToBox(env, { ...payload, event: 'sunday_record_saved', handler: 'box', savedAt: new Date().toISOString() });
 }
 
+/**
+ * afterchange-20261213: the IT administrator corrected a saved Kingdom Sunday in the app. The box refreshes that
+ * month's remittance check if one has already gone out and is waiting (the same Refresh as the button), so the
+ * emails, Telegram and the group match the corrected figures. Before the check goes out there is nothing to do:
+ * the cut-off run reads the corrected figures anyway.
+ */
+export async function postSundayCorrected(env, payload) {
+  if (!watchdogToken(env)) return false;
+  return postToBox(env, { ...payload, event: 'sunday_corrected', handler: 'box', savedAt: new Date().toISOString() });
+}
+
 /** True when at least one destination is configured. */
 export function monthEndConfigured(env) {
   return !!(String(env?.REMIT_WEBHOOK_URL || '').trim() || watchdogToken(env));

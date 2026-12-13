@@ -20,7 +20,7 @@ import {
   REMIT_ACTION_PARISH,
   REMIT_ACTION_TEST_TTL_S,
 } from '../_lib/remit-action-token.js';
-import { deliverMonthEndEvent, monthEndConfigured, actionButtonPeople, postSundayRecord } from '../_lib/month-end-events.js';
+import { deliverMonthEndEvent, monthEndConfigured, actionButtonPeople, postSundayRecord, postSundayCorrected } from '../_lib/month-end-events.js';
 import { dublinToday, cutoffSignalMarkerKey, decideCutoffSignal, missingSundays } from '../_lib/cutoff-date-signal.js';
 import { planReceipt, checkRead } from '../_lib/receipt-record.js';
 import { planSatAlign, applyPlanToList, undoFromList } from '../_lib/sat-align.js';
@@ -2115,6 +2115,107 @@ async function updateSatelliteIncome(DB, id, data) {
   return ok({ id, updated: true, totalCollection: Math.round(total * 100) / 100 });
 }
 
+// income-correct-20261213: the IT administrator corrects a saved Kingdom Sunday's amounts in place, through the
+// app, instead of a direct database edit (which skipped the Clerk box's signal, so the check email and the group
+// were left out of date). Optionally the amount taken off is recorded as other income (not remitted), the way
+// the 13 Dec 2026 Annual Thanksgiving was moved. Safe only while the Sunday's cash is still with the accountant,
+// so it refuses once a cash deposit has been recorded on or after that Sunday, or money from it paid an expense.
+// The bank-transfer and petty-cash parts of the Sunday stay as they were. Every change is noted on the record.
+const SUNDAY_CORRECT_FIELDS = ['membersTithe', 'ministersTithe', 'thanksgiving', 'sundaySchool', 'slo', 'crm',
+  'workersOffering', 'firstFruit', 'childrenOffering', 'weekendOffering', 'holyCommunionOffering'];
+const round2 = (v) => Math.round(Number(v) * 100) / 100;
+const naira = (v) => '₦' + round2(v).toLocaleString('en-NG', { maximumFractionDigits: 2 });
+async function correctSundayIncome(DB, request, id, body, user) {
+  const pin = String(body?.pin || '').trim();
+  if (!pin || !user?.id) return err('Enter your IT Admin PIN to confirm.', 400);
+  const throttleKey = `fin:${user.id}:${clientIp(request)}`;
+  const attempt = await throttleAttempt(DB, throttleKey);
+  if (attempt.lockedMinutes) return lockedResponse(attempt.lockedMinutes);
+  const me = await DB.prepare(`SELECT id,name,role,pin FROM users WHERE id=?`).bind(user.id).first();
+  if (!me || me.role !== 'it_admin' || !(await verifyPin(me.pin, pin))) {
+    await throttleFailed(DB, throttleKey, attempt);
+    return err('Incorrect PIN. Please try again.', 403);
+  }
+  await throttleReset(DB, throttleKey);
+
+  const reason = String(body?.reason || '').trim().slice(0, 300);
+  if (reason.length < 5) return err('Say briefly why this Sunday is being corrected.', 400);
+  const row = await DB.prepare(`SELECT * FROM income WHERE id=?`).bind(id).first();
+  if (!row) return err('That Sunday record was not found.', 404);
+  if (!isSundayCollectionSource(row.source)) return err('Only a Sunday collection can be corrected here.', 400);
+  const date = String(row.date || '').slice(0, 10);
+
+  const dep = await DB.prepare(`SELECT COUNT(*) AS n FROM cash_transactions WHERE type='cash_deposit' AND (income_ref=? OR date>=?)`)
+    .bind(id, date).first();
+  if (num(dep?.n) > 0) {
+    return err('A cash deposit has been recorded on or after this Sunday, so its cash may already be in the bank. It can no longer be corrected here.', 409);
+  }
+  try {
+    const ex = await DB.prepare(`SELECT COUNT(*) AS n FROM expenses WHERE income_ref=?`).bind(id).first();
+    if (num(ex?.n) > 0) return err('Money from this Sunday has already paid an expense, so it can no longer be corrected here.', 409);
+  } catch { /* no income_ref column on this database: nothing can be linked */ }
+
+  const amounts = (body && typeof body.amounts === 'object' && body.amounts) || {};
+  const sets = [], vals = [], changes = [];
+  let delta = 0;
+  for (const camel of SUNDAY_CORRECT_FIELDS) {
+    const col = INCOME_CAMEL_TO_SNAKE[camel];
+    if (!col || !(col in row) || amounts[camel] === undefined || amounts[camel] === '') continue;
+    const v = round2(amounts[camel]);
+    if (!Number.isFinite(v) || v < 0) return err(`${INCOME_TYPE_LABELS[col] || camel} must be a number of 0 or more.`, 400);
+    const old = round2(num(row[col]));
+    if (Math.abs(v - old) < 0.005) continue;
+    sets.push(`${col}=?`); vals.push(v); delta += v - old;
+    changes.push({ field: camel, label: INCOME_TYPE_LABELS[col] || camel, from: old, to: v });
+  }
+  if (!changes.length) return err('Nothing was changed.', 400);
+  const oldTotal = round2(num(row.total_collection));
+  const newTotal = round2(oldTotal + delta);
+  const held = round2(num(row.bank_transfer_amount) + num(row.direct_petty_cash));
+  if (newTotal < 0 || newTotal + 0.005 < held) {
+    return err(`The new total (${naira(newTotal)}) is less than the bank transfer and petty cash already taken from this Sunday (${naira(held)}).`, 400);
+  }
+  let move = null;
+  if (body?.moveToOther) {
+    const amt = round2(body.moveToOther.amount);
+    const label = String(body.moveToOther.label || '').trim().slice(0, 120);
+    if (!(amt > 0)) return err('Enter the amount to record as other income.', 400);
+    if (amt > round2(oldTotal - newTotal) + 0.005) return err('The amount recorded as other income cannot be more than the amount taken off this Sunday.', 400);
+    if (!label) return err('Name the other income, for example Annual Thanksgiving.', 400);
+    move = { amt, label };
+  }
+
+  const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+  const auditLine = `[Corrected by ${me.name} at ${stamp} UTC: ${changes.map(c => `${c.label} ${naira(c.from)} → ${naira(c.to)}`).join('; ')}`
+    + `; total ${naira(oldTotal)} → ${naira(newTotal)}${move ? `; ${naira(move.amt)} recorded as other income (${move.label})` : ''}. Reason: ${reason}]`;
+  sets.push('total_collection=?'); vals.push(newTotal);
+  const hasNotes = 'notes' in row;
+  if (hasNotes) { sets.push('notes=?'); vals.push([row.notes, auditLine].filter(Boolean).join('\n')); }
+  await DB.prepare(`UPDATE income SET ${sets.join(',')} WHERE id=?`).bind(...vals, id).run();
+
+  let otherIncomeId = '';
+  if (move) {
+    try {
+      const res = await createIncome(DB, {
+        date, source: 'other', paymentMethod: 'cash', donorName: '', recordedBy: me.name,
+        totalCollection: move.amt, bankTransferAmount: 0, directPettyCash: 0, depositConfirmed: false,
+        notes: `${move.label}. Moved from the ${date} Sunday collection by ${me.name}. Reason: ${reason}`,
+      });
+      const saved = await res.clone().json().catch(() => null);
+      if (res.status !== 200 || !saved?.id) throw new Error('other income not saved');
+      otherIncomeId = saved.id;
+    } catch (e) {
+      // Put the Sunday back exactly as it was, so a half-done correction never stays.
+      const back = changes.map(c => `${INCOME_CAMEL_TO_SNAKE[c.field]}=?`).concat(['total_collection=?'], hasNotes ? ['notes=?'] : []);
+      const backVals = changes.map(c => c.from).concat([oldTotal], hasNotes ? [row.notes ?? ''] : []);
+      await DB.prepare(`UPDATE income SET ${back.join(',')} WHERE id=?`).bind(...backVals, id).run();
+      return err('The other-income entry could not be saved, so nothing was changed. Please try again.', 500);
+    }
+  }
+  return ok({ id, date, corrected: true, changes, totalBefore: oldTotal, totalAfter: newTotal, otherIncomeId,
+    movedToOther: move ? move.amt : 0, note: auditLine });
+}
+
 function satelliteDb(env, code) {
   return SAT_CODE_RE.test(String(code || '')) ? (env[`SAT_${code}`] || null) : null;
 }
@@ -2516,6 +2617,30 @@ async function routeApiRequest(context, { DB, url, method, path, parts, route, p
     if (route === 'accountant-cash-pool' && method === 'GET' && !param) return await getAccountantCashPool(DB);
 
     // ── /api/income ────────────────────────────────────────────
+    // ── /api/income-correct/:id — the IT administrator corrects a saved Sunday (Kingdom only) ──
+    if (route === 'income-correct' && method === 'POST' && param && !context.satParish) {
+      if (authz?.finance?.role !== 'it_admin') return finAuthErr('forbidden', 403, 'Only the IT administrator can correct a saved Sunday.');
+      const result = await correctSundayIncome(DB, request, param, body, authz.finance);
+      if (result.status === 200) {
+        const saved = await result.clone().json().catch(() => null);
+        // The same signal a Sunday save sends: the Clerk box updates the group and, once a check has gone out
+        // for that month, refreshes it (box/afterchange-20261213).
+        if (saved?.date) {
+          queueSundayRecordSignal(context, env, { kind: 'collection', date: saved.date, recordId: param });
+          try {
+            if (monthEndConfigured(env)) {
+              const job = postSundayCorrected(env, { date: saved.date, recordId: param, by: authz.finance?.name || '',
+                totalBefore: saved.totalBefore, totalAfter: saved.totalAfter, movedToOther: saved.movedToOther || 0 })
+                .then(ok => { if (!ok) console.error(`[month-end] correction signal for ${saved.date} not accepted by the box`); })
+                .catch(e => console.error('[month-end] correction signal failed:', e?.message || e));
+              if (typeof context?.waitUntil === 'function') context.waitUntil(job);
+            }
+          } catch (e) { console.error('[month-end] could not queue the correction signal:', e?.message || e); }
+        }
+      }
+      return result;
+    }
+
     if (route === 'income') {
       if (method === 'GET'  && !param) return await getIncome(DB);
       if (method === 'POST' && !param) {
@@ -2541,7 +2666,15 @@ async function routeApiRequest(context, { DB, url, method, path, parts, route, p
       }
       if (method === 'PUT'  &&  param && context.satParish) return await updateSatelliteIncome(DB, param, body);
       if (method === 'PUT'  &&  param) return await updateIncome(DB, param, body);
-      if (method === 'DELETE' && param) return await deleteIncome(DB, param);
+      if (method === 'DELETE' && param) {
+        // afterchange-20261213: a deleted Sunday changes the month's figures too, so tell the box like a save does.
+        const gone = await DB.prepare(`SELECT date, source FROM income WHERE id=?`).bind(param).first().catch(() => null);
+        const result = await deleteIncome(DB, param);
+        if (result.status === 200 && gone?.date && isSundayCollectionSource(gone.source)) {
+          queueSundayRecordSignal(context, env, { kind: 'collection', date: String(gone.date).slice(0, 10), recordId: param });
+        }
+        return result;
+      }
     }
 
     // ── /api/attendance ────────────────────────────────────────
