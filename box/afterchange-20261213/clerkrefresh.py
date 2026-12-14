@@ -45,33 +45,23 @@ def _note(who, reason, date=None):
     return f"{what} by {who}" + (f": {reason}" if reason else "") + ". This check was re-read after that change."
 
 
-def _kingdom_state(month, date):
-    """(result, message, key, entry): whether the Kingdom run can be refreshed now."""
+def refresh_kingdom(month, who, reason, date=None, dry=False, locked=False):
+    """Kingdom: M.do_refresh + post_checklist, exactly as the Refresh button. Caller may already hold the monthend lock."""
     key, e = kingdom_entry_for(month=month, date=date)
     if not key:
-        return "no-run", f"no Kingdom run for {month or date} yet; the cut-off run will read the new figures", None, None
+        return "no-run", f"no Kingdom run for {month or date} yet; the cut-off run will read the new figures"
     status = e.get("status")
     if status != "awaiting-reply":
         if e.get("rrr") or status in ("done", "generating"):
-            return "closed", f"the {e.get('month')} check already has an RRR (status {status}); nothing was refreshed", key, e
-        return "not-waiting", f"the {e.get('month')} check is not waiting for a reply (status {status}); nothing was refreshed", key, e
-    return "ok", "", key, e
-
-
-def refresh_kingdom(month, who, reason, date=None, dry=False, locked=False):
-    """Kingdom: M.do_refresh + post_checklist, exactly as the Refresh button. Caller may already hold the monthend lock.
-    The run's state is read only while the lock is held, so a Generate RRR that closes the month first is respected."""
+            return "closed", f"the {e.get('month')} check already has an RRR (status {status}); nothing was refreshed"
+        return "not-waiting", f"the {e.get('month')} check is not waiting for a reply (status {status}); nothing was refreshed"
     if dry:
-        res, msg, key, e = _kingdom_state(month, date)
-        return (res, msg) if res != "ok" else ("would-refresh", f"would refresh {key} ({e.get('month')})")
+        return "would-refresh", f"would refresh {key} ({e.get('month')})"
     lock = None
     if not locked:
         lock = open(os.path.join(M.MD, "lock"), "w")
         fcntl.flock(lock, fcntl.LOCK_EX)
     try:
-        res, msg, key, e = _kingdom_state(month, date)
-        if res != "ok":
-            return res, msg
         ctx = {"key": key, "month": e["month"], "periodStart": key.split("..")[0], "periodEnd": key.split("..")[-1],
                "event_file": None}
         c = {"personName": who, "person": "david", "clickedAtUk": M.ukfmt(), "month": e["month"], "key": key}
@@ -111,14 +101,6 @@ def refresh_satellite(code, month, who, reason, dry=False):
     lock = open(os.path.join(M.MD, "lock"), "w")
     fcntl.flock(lock, fcntl.LOCK_EX)
     try:
-        runs = _runs(state, month)  # read again under the lock: a Generate RRR may have closed the month meanwhile
-        status = (runs.get(key) or {}).get("status")
-        if status != "awaiting-reply":
-            try:
-                os.remove(f)
-            except OSError:
-                pass
-            return ("closed" if (runs.get(key) or {}).get("rrr") else "not-waiting"), f"parish {code} {month} is {status}; nothing was refreshed"
         r = subprocess.run([sys.executable, os.path.join(TOOLS, "satmonthend.py"), f], capture_output=True, text=True, timeout=5400)
     finally:
         lock.close()

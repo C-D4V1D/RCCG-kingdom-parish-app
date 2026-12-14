@@ -59,6 +59,7 @@ Download each folder from `https://raw.githubusercontent.com/C-D4V1D/RCCG-kingdo
 | 26 | `csrtier-20261213` | `bash install.sh` |
 | 27 | `afterchange-20261213` | `bash install.sh` |
 | 28 | `satemail-20261213` | `bash install.sh` |
+| 29 | `lockfix-20261214` | `bash install.sh` |
 
 In a fresh build the retired steps print a "re-run afterwards" warning. You can ignore it there, because the later steps
 come next anyway. Add every new installer to the end of this table in the same PR that adds it.

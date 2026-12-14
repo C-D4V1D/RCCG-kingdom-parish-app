@@ -27,7 +27,7 @@ test('bundle: valid shell, SHA256SUMS matches, INSTALL-ORDER lists it as step 28
   const r = spawnSync('sha256sum', ['-c', '--quiet', 'SHA256SUMS'], { cwd: BUNDLE, encoding: 'utf8' });
   if (!r.error) assert.equal(r.status, 0, r.stdout + r.stderr);
   const rows = fs.readFileSync(path.join(REPO, 'box/INSTALL-ORDER.md'), 'utf8').split('\n').filter(l => /^\| \d+ \|/.test(l));
-  assert.match(rows[rows.length - 1], /^\| 28 \| `satemail-20261213`/);
+  assert.ok(rows.some(l => /^\| 28 \| `satemail-20261213`/.test(l)));
   const install = fs.readFileSync(path.join(BUNDLE, 'install.sh'), 'utf8');
   assert.match(install, /-ge 0725/);
   assert.doesNotMatch(install, /send_msg|mailer|ensure_running/, 'the installer must not send or restart anything');
