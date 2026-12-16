@@ -21,6 +21,7 @@ import {
   REMIT_ACTION_TEST_TTL_S,
 } from '../_lib/remit-action-token.js';
 import { deliverMonthEndEvent, monthEndConfigured, actionButtonPeople, postSundayRecord, postSundayCorrected } from '../_lib/month-end-events.js';
+import { handleKingdomPostSyncLinks } from '../_lib/kingdom-post-sync-links.js';
 import { dublinToday, cutoffSignalMarkerKey, decideCutoffSignal, missingSundays } from '../_lib/cutoff-date-signal.js';
 import { planReceipt, checkRead } from '../_lib/receipt-record.js';
 import { planSatAlign, applyPlanToList, undoFromList } from '../_lib/sat-align.js';
@@ -47,7 +48,7 @@ const CORS_HEADERS = {
   'Content-Type': 'application/json',
   'Access-Control-Allow-Origin': APP_ORIGIN,
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, X-KPSC-Session, Authorization, X-Automation-Key',
+  'Access-Control-Allow-Headers': 'Content-Type, X-KPSC-Session, Authorization, X-Automation-Key, X-Clerk-Service',
   'Access-Control-Expose-Headers': 'X-Finance-Token',
 };
 
@@ -385,6 +386,7 @@ function classifyApiRoute(route, param, method) {
   if ((route === 'partnership-pledge' || route === 'partnership-feedback') && POST) return 'public';
   if (route === 'termii-webhook' && POST) return 'public';   // HMAC-verified in handleTermiiWebhook
   if (route === 'internal') return 'public';                 // CRON_SECRET / EMAIL_INGEST_SECRET
+  if (route === 'kingdom-post-sync-links') return 'public'; // dedicated Clerk service credential checked in its handler
   if (SHARED_ROUTES.has(route)) return 'shared';
   if (route.startsWith('kpsc-') || route.startsWith('voice-') || KPSC_NATIVE_ROUTES.has(route)) return 'kpsc';
   return 'finance';
@@ -2384,6 +2386,11 @@ async function routeApiRequest(context, { DB, url, method, path, parts, route, p
       body.bankTransferAmount = 0;
       body.directPettyCash = 0;
       if (authz?.finance?.name) body.recordedBy = authz.finance.name;
+    }
+
+    // ── /api/kingdom-post-sync-links ─────────────────────────
+    if (route === 'kingdom-post-sync-links' && method === 'POST' && !param) {
+      return await handleKingdomPostSyncLinks(request, env, body);
     }
 
     // ── /api/init ──────────────────────────────────────────────
